@@ -12,4 +12,4 @@ WORKDIR /opt/mobilepay
 COPY --from=build --chown=10001:10001 /build/target/mobilepay-*-SNAPSHOT.jar app.jar
 USER 10001:10001
 EXPOSE 8080 9091
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=70", "-jar", "/opt/mobilepay/app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=70", "-XX:+ExitOnOutOfMemoryError", "-jar", "/opt/mobilepay/app.jar"]

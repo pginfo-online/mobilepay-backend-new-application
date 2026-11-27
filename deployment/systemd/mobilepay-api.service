@@ -1,0 +1,37 @@
+[Unit]
+Description=MobilePay Backend API Service
+After=network-online.target postgresql.service redis-server.service rabbitmq-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mobilepay
+Group=mobilepay
+WorkingDirectory=/opt/mobilepay
+EnvironmentFile=/etc/mobilepay/api.env
+ExecStart=/usr/bin/java \
+  -Xms256m \
+  -Xmx512m \
+  -XX:+UseG1GC \
+  -XX:+ExitOnOutOfMemoryError \
+  -Djava.security.egd=file:/dev/./urandom \
+  -jar /opt/mobilepay/current/mobilepay.jar
+SuccessExitStatus=143
+KillSignal=SIGTERM
+TimeoutStopSec=40
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/mobilepay
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mobilepay-api
+
+[Install]
+WantedBy=multi-user.target

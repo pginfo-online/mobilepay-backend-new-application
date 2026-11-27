@@ -18,12 +18,23 @@ class ApplicationConfig {
     @Bean
     DataKey dataKey(MobilePayProperties properties, Environment environment) {
         boolean publicDeployment = environment.matchesProfiles("prod | staging");
-        byte[] key = Base64.getDecoder().decode(properties.dataKey());
+        byte[] key;
+        try {
+            key = Base64.getDecoder().decode(properties.dataKey().strip());
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalStateException("MOBILEPAY_DATA_KEY must be a base64 encoded 32-byte key", exception);
+        }
         if (key.length != 0 && key.length != 32 || key.length == 0 && (publicDeployment || properties.moneyEnabled())) {
             throw new IllegalStateException("MOBILEPAY_DATA_KEY must be a base64 encoded 32-byte key");
         }
         validateOrigin(properties.payonclick().url(), publicDeployment);
         validateOrigin(properties.razorpay().url(), publicDeployment);
+        for (String origin : properties.cors().allowedOrigins()) {
+            if ("*".equals(origin)) {
+                throw new IllegalStateException("Wildcard CORS origin is not allowed");
+            }
+            validateOrigin(URI.create(origin), environment.matchesProfiles("prod"));
+        }
         if (properties.worker().concurrency() < 1 || properties.worker().concurrency() > 32
                 || properties.payonclick().requestsPerMinute() < 1
                 || properties.risk().dailyOrderLimit() < 1 || properties.risk().dailyAmountLimitMinor() < 100) {
@@ -51,6 +62,8 @@ class ApplicationConfig {
         var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
         scheduler.setPoolSize(2);
         scheduler.setThreadNamePrefix("mobilepay-scheduled-");
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(25);
         return scheduler;
     }
 
@@ -58,6 +71,8 @@ class ApplicationConfig {
     org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler receiptScheduler() {
         var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("mobilepay-receipts-");
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(25);
         return scheduler;
     }
 

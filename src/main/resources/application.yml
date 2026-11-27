@@ -48,7 +48,14 @@ spring:
       use-big-decimal-for-floats: true
   lifecycle:
     timeout-per-shutdown-phase: 30s
+  task:
+    scheduling:
+      shutdown:
+        await-termination: true
+        await-termination-period: 25s
 server:
+  port: ${SERVER_PORT:8080}
+  address: ${SERVER_ADDRESS:0.0.0.0}
   shutdown: graceful
   request:
     header:
@@ -118,3 +125,5 @@ mobilepay:
     name: ${CLOUDINARY_CLOUD_NAME:}
     key: ${CLOUDINARY_API_KEY:}
     secret: ${CLOUDINARY_API_SECRET:}
+  cors:
+    allowed-origins: ${MOBILEPAY_CORS_ALLOWED_ORIGINS:}

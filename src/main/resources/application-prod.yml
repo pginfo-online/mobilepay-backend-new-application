@@ -1,16 +1,36 @@
 spring:
   flyway:
     enabled: ${FLYWAY_ENABLED:false}
+  datasource:
+    hikari:
+      max-lifetime: ${DATABASE_MAX_LIFETIME_MS:1800000}
+      keepalive-time: ${DATABASE_KEEPALIVE_MS:300000}
 server:
+  port: ${SERVER_PORT:8080}
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  compression:
+    enabled: true
   request:
     header:
       forwarded:
         strategy: web-server
   tomcat:
     remoteip:
-      internal-proxies: '${TRUSTED_PROXY_REGEX:127[.]0[.]0[.]1}'
+      internal-proxies: '${TRUSTED_PROXY_REGEX:127[.]0[.]0[.]1|0:0:0:0:0:0:0:1}'
 management:
   server:
-    port: 9091
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
+    port: ${MANAGEMENT_PORT:9091}
+logging:
+  level:
+    root: ${LOG_LEVEL_ROOT:INFO}
+    com.worknai.mobilepay: ${LOG_LEVEL_APP:INFO}
+    org.springframework.web: WARN
+    org.hibernate.SQL: OFF
+  logback:
+    rollingpolicy:
+      max-file-size: 50MB
+      max-history: 14
+      total-size-cap: 500MB
 mobilepay:
   require-verified-email: true

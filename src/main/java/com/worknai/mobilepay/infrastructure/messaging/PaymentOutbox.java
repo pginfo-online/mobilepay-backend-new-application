@@ -110,7 +110,7 @@ class PaymentOutbox {
         return false;
     }
 
-    @RabbitListener(queues = WORK_QUEUE)
+    @RabbitListener(queues = WORK_QUEUE, autoStartup = "${mobilepay.worker.enabled:true}")
     void wake(Message message) {
         UUID.fromString(new String(message.getBody(), StandardCharsets.US_ASCII));
         worker.dispatch();
@@ -120,6 +120,8 @@ class PaymentOutbox {
     org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler outboxScheduler() {
         var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("mobilepay-outbox-");
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(25);
         return scheduler;
     }
 
