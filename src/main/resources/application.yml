@@ -1,0 +1,120 @@
+spring:
+  autoconfigure:
+    exclude: org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
+  mail:
+    properties:
+      mail.smtp.connectiontimeout: 3000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
+  application:
+    name: mobilepay
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/mobilepay}
+    username: ${DATABASE_USER:mobilepay}
+    password: ${DATABASE_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${DATABASE_POOL_SIZE:12}
+      minimum-idle: 1
+      connection-timeout: 3000
+  flyway:
+    enabled: ${FLYWAY_ENABLED:true}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      timeout: 2s
+      repositories:
+        enabled: false
+  rabbitmq:
+    addresses: ${RABBITMQ_URL:amqp://guest:guest@localhost:5672}
+    connection-timeout: 3s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        prefetch: 1
+        concurrency: 1
+        max-concurrency: 2
+        default-requeue-rejected: false
+  jackson:
+    deserialization:
+      accept-float-as-int: false
+      fail-on-trailing-tokens: true
+      use-big-decimal-for-floats: true
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+server:
+  shutdown: graceful
+  request:
+    header:
+      forwarded:
+        strategy: none
+  error:
+    include-message: never
+    include-stacktrace: never
+  tomcat:
+    threads:
+      max: ${HTTP_MAX_THREADS:100}
+    connection-timeout: 5s
+    max-swallow-size: 64KB
+  max-http-request-header-size: 16KB
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+      group:
+        readiness:
+          include: readinessState,db,redis
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        mobilepay.provider.request: true
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+mobilepay:
+  data-key: ${MOBILEPAY_DATA_KEY:}
+  money-enabled: ${MOBILEPAY_MONEY_ENABLED:false}
+  new-orders-enabled: ${MOBILEPAY_NEW_ORDERS_ENABLED:true}
+  require-verified-email: ${MOBILEPAY_REQUIRE_VERIFIED_EMAIL:false}
+  mail-from: ${MOBILEPAY_MAIL_FROM:}
+  worker:
+    enabled: ${MOBILEPAY_WORKER_ENABLED:true}
+    concurrency: ${MOBILEPAY_WORKER_CONCURRENCY:4}
+  rabbit-enabled: ${MOBILEPAY_RABBIT_ENABLED:true}
+  payonclick:
+    url: ${PAYONCLICK_URL:https://payonclick.in}
+    key-id: ${PAYONCLICK_KEY_ID:}
+    signing-secret: ${PAYONCLICK_SIGNING_SECRET:}
+    tpin: ${PAYONCLICK_TPIN:}
+    webhook-secret: ${PAYONCLICK_WEBHOOK_SECRET:}
+    requests-per-minute: ${PAYONCLICK_REQUESTS_PER_MINUTE:45}
+  razorpay:
+    url: ${RAZORPAY_URL:https://api.razorpay.com}
+    key-id: ${RAZORPAY_KEY_ID:}
+    key-secret: ${RAZORPAY_KEY_SECRET:}
+    webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:}
+  risk:
+    daily-order-limit: ${MOBILEPAY_DAILY_ORDER_LIMIT:40}
+    daily-amount-limit-minor: ${MOBILEPAY_DAILY_AMOUNT_LIMIT_MINOR:20000000}
+  firebase:
+    enabled: ${FIREBASE_PUSH_ENABLED:false}
+    project-id: ${FIREBASE_PROJECT_ID:}
+  cloudinary:
+    name: ${CLOUDINARY_CLOUD_NAME:}
+    key: ${CLOUDINARY_API_KEY:}
+    secret: ${CLOUDINARY_API_SECRET:}

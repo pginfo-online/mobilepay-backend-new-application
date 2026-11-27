@@ -1,0 +1,16 @@
+spring:
+  flyway:
+    enabled: ${FLYWAY_ENABLED:false}
+server:
+  request:
+    header:
+      forwarded:
+        strategy: web-server
+  tomcat:
+    remoteip:
+      internal-proxies: '${TRUSTED_PROXY_REGEX:127[.]0[.]0[.]1}'
+management:
+  server:
+    port: 9091
+mobilepay:
+  require-verified-email: true

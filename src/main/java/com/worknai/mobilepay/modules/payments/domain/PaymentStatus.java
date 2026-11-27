@@ -1,0 +1,6 @@
+package com.worknai.mobilepay.modules.payments.domain;
+
+public enum PaymentStatus {
+    CREATED, PENDING_PAYMENT, EXPIRED, REJECTED, FUNDED, PROCESSING, PENDING_PROVIDER,
+    UNKNOWN_PROVIDER, SUCCESS, FAILED, REVERSED, REFUND_PENDING, REFUNDED
+}

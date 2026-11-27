@@ -1,0 +1,18 @@
+server:
+  request:
+    header:
+      forwarded:
+        strategy: web-server
+  tomcat:
+    remoteip:
+      internal-proxies: '${TRUSTED_PROXY_REGEX:127[.]0[.]0[.]1}'
+management:
+  server:
+    port: 9091
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    enabled: true
+mobilepay:
+  require-verified-email: true

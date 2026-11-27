@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: MobilePay
+    type: file
+    folder: MobilePay
+    options:
+      path: /var/lib/grafana/dashboards
