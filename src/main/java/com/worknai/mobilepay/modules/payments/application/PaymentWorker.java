@@ -15,6 +15,7 @@ import com.worknai.mobilepay.modules.payments.infrastructure.PaymentWork;
 import com.worknai.mobilepay.modules.payments.infrastructure.PaymentWork.Claim;
 import com.worknai.mobilepay.modules.payments.infrastructure.PaymentWork.Stage;
 import com.worknai.mobilepay.modules.providers.application.FulfillmentProvider;
+import com.worknai.mobilepay.modules.providers.application.ServiceKind;
 import com.worknai.mobilepay.modules.refunds.application.RefundWorkflow;
 import jakarta.annotation.PreDestroy;
 import java.time.Clock;
@@ -26,6 +27,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -43,13 +45,15 @@ public class PaymentWorker {
     private final RefundWorkflow refunds;
     private final PayloadEncryption encryption;
     private final ObjectMapper mapper;
+    private final ObjectProvider<GiftFulfillmentBridge> giftBridge;
     private final Clock clock;
     private final Semaphore slots;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 
     PaymentWorker(MobilePayProperties config, PaymentWork work, PaymentStore store, PaymentProgress progress,
                   PaymentGateway gateway, FulfillmentProvider provider, RefundWorkflow refunds,
-                  PayloadEncryption encryption, ObjectMapper mapper, Clock clock) {
+                  PayloadEncryption encryption, ObjectMapper mapper, ObjectProvider<GiftFulfillmentBridge> giftBridge,
+                  Clock clock) {
         this.config = config;
         this.work = work;
         this.store = store;
@@ -59,6 +63,7 @@ public class PaymentWorker {
         this.refunds = refunds;
         this.encryption = encryption;
         this.mapper = mapper;
+        this.giftBridge = giftBridge;
         this.clock = clock;
         this.slots = new Semaphore(config.worker().concurrency());
     }
@@ -143,9 +148,10 @@ public class PaymentWorker {
         if (expired(payment)) {
             return PaymentDecision.change(DONE, 0, CHECKOUT_EXPIRED, null);
         }
-        if (!payment.kind().isBill()) {
+        ServiceKind fulfillmentKind = fulfillmentKind(payment);
+        if (!fulfillmentKind.isBill()) {
             try {
-                if (!provider.canRecharge(payment.kind(), payment.amountMinor(), target(payment).path("operator").asInt())) {
+                if (!provider.canRecharge(fulfillmentKind, payment.amountMinor(), target(payment).path("operator").asInt())) {
                     return PaymentDecision.change(DONE, 0, CHECKOUT_REJECTED, null);
                 }
             } catch (ProviderFailure failure) {
@@ -202,7 +208,7 @@ public class PaymentWorker {
             if (!PaymentVerification.captured(verified, payment) || !captures.getFirst().equals(verified.path("id").asString())) {
                 return PaymentDecision.issue(REVIEW, 0, NONE, "CAPTURE_MISMATCH");
             }
-            return PaymentDecision.change(SEND_PROVIDER, 0, CAPTURED, captures.getFirst());
+            return PaymentDecision.change(payment.kind().isGift() ? DONE : SEND_PROVIDER, 0, CAPTURED, captures.getFirst());
         }
         boolean deadlinePassed = expired(payment);
         boolean closePolling = clock.instant().isAfter(payment.checkoutExpiresAt().plus(Duration.ofDays(2)));
@@ -211,40 +217,48 @@ public class PaymentWorker {
     }
 
     private PaymentDecision sendProvider(Claim claim, Payment payment) {
-        if (expired(payment)) {
+        if (payment.kind().isGift()) {
+            var bridge = giftBridge.getIfAvailable();
+            if (bridge == null || !bridge.isClaimedForFulfillment(payment)) {
+                return PaymentDecision.change(DONE, 0, NONE, null);
+            }
+        } else if (expired(payment)) {
             return PaymentDecision.issue(START_REFUND, 0, FAILED, "CHECKOUT_EXPIRED_BEFORE_SUBMISSION");
         }
+        ServiceKind fulfillmentKind = fulfillmentKind(payment);
         JsonNode target = target(payment);
-        long delay = pollDelay(payment);
+        long delay = pollDelay(fulfillmentKind);
         if (!progress.checkpoint(claim, CHECK_PROVIDER, delay)) {
             return null;
         }
-        return providerResult(payment, target, provider.submit(payment.kind(), payment.amountMinor(),
+        return providerResult(payment, fulfillmentKind, target, provider.submit(fulfillmentKind, payment.amountMinor(),
                 payment.clientReference(), target), true);
     }
 
     private PaymentDecision checkProvider(Claim claim, Payment payment) {
+        ServiceKind fulfillmentKind = fulfillmentKind(payment);
         if (payment.providerReference() == null) {
-            JsonNode data = provider.byClientReference(payment.kind(), payment.clientReference());
+            JsonNode data = provider.byClientReference(fulfillmentKind, payment.clientReference());
             String reference = PaymentVerification.providerReference(data, payment);
             return PaymentDecision.change(CHECK_PROVIDER, 4, PROVIDER_REFERENCE, reference);
         }
-        PaymentDecision result = providerResult(payment, target(payment),
-                provider.byReference(payment.kind(), payment.providerReference()), false);
+        PaymentDecision result = providerResult(payment, fulfillmentKind, target(payment),
+                provider.byReference(fulfillmentKind, payment.providerReference()), false);
         if (result.stage() == CHECK_PROVIDER && claim.attempt() >= 240) {
             return PaymentDecision.issue(REVIEW, 0, NONE, "PROVIDER_OUTCOME_UNKNOWN");
         }
         return result;
     }
 
-    private PaymentDecision providerResult(Payment payment, JsonNode target, JsonNode data, boolean submitted) {
+    private PaymentDecision providerResult(Payment payment, ServiceKind fulfillmentKind, JsonNode target,
+                                           JsonNode data, boolean submitted) {
         String reference = PaymentVerification.providerReference(data, payment);
         if (submitted && data.path("duplicate").asBoolean(false)) {
-            return PaymentDecision.change(CHECK_PROVIDER, pollDelay(payment), PROVIDER_REFERENCE, reference);
+            return PaymentDecision.change(CHECK_PROVIDER, pollDelay(fulfillmentKind), PROVIDER_REFERENCE, reference);
         }
-        if (!PaymentVerification.recipientAndAmount(data, payment, target)) {
+        if (!PaymentVerification.recipientAndAmount(data, payment, target, fulfillmentKind)) {
             if (submitted) {
-                return PaymentDecision.change(CHECK_PROVIDER, pollDelay(payment), PROVIDER_REFERENCE, reference);
+                return PaymentDecision.change(CHECK_PROVIDER, pollDelay(fulfillmentKind), PROVIDER_REFERENCE, reference);
             }
             throw ProviderHttp.invalidResponse();
         }
@@ -256,27 +270,27 @@ public class PaymentWorker {
         }
         return switch (status) {
             case "SUCCESS" -> {
-                String network = PaymentVerification.networkReference(data.path(payment.kind().isBill() ? "bbps_txn_id" : "operator_ref"));
-                long debit = providerDebit(payment, data);
+                String network = PaymentVerification.networkReference(data.path(fulfillmentKind.isBill() ? "bbps_txn_id" : "operator_ref"));
+                long debit = providerDebit(payment, fulfillmentKind, data);
                 if (refunded || network == null) {
                     throw ProviderHttp.invalidResponse();
                 }
                 yield new PaymentDecision(DONE, 0, FULFILLED, reference, network, debit, null);
             }
-            case "PENDING" -> PaymentDecision.change(CHECK_PROVIDER, submitted ? pollDelay(payment) : 45,
+            case "PENDING" -> PaymentDecision.change(CHECK_PROVIDER, submitted ? pollDelay(fulfillmentKind) : 45,
                     PROVIDER_PENDING, reference);
             case "FAILED" -> refunded
-                    ? new PaymentDecision(START_REFUND, 0, FAILED, reference, null, providerDebit(payment, data), null)
+                    ? new PaymentDecision(START_REFUND, 0, FAILED, reference, null, providerDebit(payment, fulfillmentKind, data), null)
                     : PaymentDecision.change(CHECK_PROVIDER, 45, PROVIDER_PENDING, reference);
             case "REFUNDED" -> refunded
-                    ? new PaymentDecision(START_REFUND, 0, REVERSED, reference, null, providerDebit(payment, data), null)
+                    ? new PaymentDecision(START_REFUND, 0, REVERSED, reference, null, providerDebit(payment, fulfillmentKind, data), null)
                     : PaymentDecision.change(CHECK_PROVIDER, 45, PROVIDER_PENDING, reference);
             default -> throw ProviderHttp.invalidResponse();
         };
     }
 
-    private long providerDebit(Payment payment, JsonNode data) {
-        long debit = payment.kind().isBill() ? payment.amountMinor() : PaymentVerification.minor(data.path("total_debit"));
+    private long providerDebit(Payment payment, ServiceKind fulfillmentKind, JsonNode data) {
+        long debit = fulfillmentKind.isBill() ? payment.amountMinor() : PaymentVerification.minor(data.path("total_debit"));
         if (debit <= 0 || payment.providerDebitMinor() != null && payment.providerDebitMinor() != debit) {
             throw ProviderHttp.invalidResponse();
         }
@@ -307,7 +321,7 @@ public class PaymentWorker {
                 if (failure instanceof FulfillmentProvider.NotDebited) {
                     yield PaymentDecision.issue(START_REFUND, 0, FAILED, failure.getMessage());
                 }
-                yield PaymentDecision.issue(CHECK_PROVIDER, pollDelay(payment), PROVIDER_UNKNOWN, "PROVIDER_OUTCOME_UNKNOWN");
+                yield PaymentDecision.issue(CHECK_PROVIDER, pollDelay(fulfillmentKind(payment)), PROVIDER_UNKNOWN, "PROVIDER_OUTCOME_UNKNOWN");
             }
             case CHECK_PROVIDER -> bounded(claim, CHECK_PROVIDER,
                     payment.status() == PaymentStatus.PROCESSING ? PROVIDER_UNKNOWN : NONE, "PROVIDER_OUTCOME_UNKNOWN", 240);
@@ -329,8 +343,20 @@ public class PaymentWorker {
         return !payment.checkoutExpiresAt().isAfter(clock.instant());
     }
 
-    private long pollDelay(Payment payment) {
-        return (payment.kind().isBill() ? 120 : 35) + jitter(payment);
+    private ServiceKind fulfillmentKind(Payment payment) {
+        if (!payment.kind().isGift()) {
+            return payment.kind();
+        }
+        var bridge = giftBridge.getIfAvailable();
+        return bridge == null ? ServiceKind.PREPAID : bridge.fulfillmentServiceKind(payment);
+    }
+
+    private long pollDelay(ServiceKind kind) {
+        return kind.isBill() ? 120 : 35;
+    }
+
+    private long pollDelay(ServiceKind kind, Payment payment) {
+        return pollDelay(kind) + jitter(payment);
     }
 
     private long jitter(Payment payment) {

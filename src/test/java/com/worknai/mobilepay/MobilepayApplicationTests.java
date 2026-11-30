@@ -5,16 +5,30 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.http.Fault;
+import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import com.worknai.mobilepay.common.Crypto;
 import com.worknai.mobilepay.config.PayloadEncryption;
 import com.worknai.mobilepay.modules.providers.payonclick.PayonclickClient;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -49,9 +63,17 @@ class MobilepayApplicationTests {
     private static WebServerApplicationContext app;
     private static JdbcTemplate db;
     private static String origin;
+    private static final String STAFF_AUDIENCE = "mobilepay-integration-admin";
+    private static final String STAFF_ACR = "test-mfa";
+    private static String staffIssuer;
+    private static RSAKey staffKey;
+    private static final String LOCAL_ADMIN_EMAIL = "admin-local@example.test";
+    private static final String LOCAL_OPERATIONS_EMAIL = "ops-local@example.test";
+    private static final String LOCAL_STAFF_PASSWORD = Crypto.token();
+    private static Path staffSeed;
 
     @BeforeAll
-    static void start() {
+    static void start() throws Exception {
         String dbUrl = System.getenv("MOBILEPAY_TEST_DB_URL");
         String redisUrl = System.getenv("MOBILEPAY_TEST_REDIS_URL");
         String rabbitUrl = System.getenv("MOBILEPAY_TEST_RABBITMQ_URL");
@@ -79,6 +101,12 @@ class MobilepayApplicationTests {
         gateway = new WireMockServer(0);
         provider.start();
         gateway.start();
+        staffIssuer = gateway.baseUrl() + "/workforce";
+        staffKey = new RSAKeyGenerator(2048).keyID("staff-integration").generate();
+        staffSeed = Files.createTempFile("mobilepay-staff-test-", ".json");
+        Files.writeString(staffSeed, JSON.writeValueAsString(List.of(
+                Map.of("email", LOCAL_ADMIN_EMAIL, "password", LOCAL_STAFF_PASSWORD, "role", "SECURITY_ADMIN"),
+                Map.of("email", LOCAL_OPERATIONS_EMAIL, "password", LOCAL_STAFF_PASSWORD, "role", "OPERATIONS"))));
         app = (WebServerApplicationContext) new SpringApplicationBuilder(MobilepayApplication.class).profiles("local").run(
                 "--server.port=0", "--spring.datasource.url=" + dbUrl, "--spring.datasource.username=" + user,
                 "--spring.datasource.password=" + password, "--spring.data.redis.url=" + redisUrl,
@@ -86,29 +114,44 @@ class MobilepayApplicationTests {
                 "--mobilepay.rabbit-enabled=" + rabbitEnabled, "--management.health.rabbit.enabled=" + rabbitEnabled,
                 "--spring.rabbitmq.addresses=" + (rabbitEnabled ? rabbitUrl : "amqp://guest:guest@127.0.0.1:5672"),
                 "--mobilepay.mail-from=integration@example.test",
+                "--mobilepay.sms.enabled=true", "--mobilepay.sms.url=" + provider.baseUrl().replace("localhost", "127.0.0.1") + "/sms",
+                "--mobilepay.sms.mobile=test", "--mobilepay.sms.password=p+a&ss", "--mobilepay.sms.entity-id=entity",
+                "--mobilepay.sms.template-id=template", "--mobilepay.sms.api-key=key", "--mobilepay.sms.sender-id=PGInfo",
+                "--mobilepay.sms.otp-key=" + Base64.getEncoder().encodeToString(new byte[32]),
+                "--mobilepay.admin.enabled=true", "--mobilepay.admin.issuer=" + staffIssuer,
+                "--mobilepay.admin.jwk-set-uri=" + staffIssuer + "/jwks",
+                "--mobilepay.admin.audience=" + STAFF_AUDIENCE, "--mobilepay.admin.required-acr=" + STAFF_ACR,
+                "--mobilepay.admin.local-password.enabled=true", "--mobilepay.admin.local-password.seed-file=" + staffSeed,
                 "--mobilepay.worker.interval=150", "--mobilepay.payonclick.url=" + provider.baseUrl(),
                 "--mobilepay.payonclick.key-id=pk_integration_test", "--mobilepay.payonclick.signing-secret=" + PROVIDER_KEY,
                 "--mobilepay.payonclick.tpin=4123", "--mobilepay.payonclick.webhook-secret=" + PROVIDER_WEBHOOK,
                 "--mobilepay.razorpay.url=" + gateway.baseUrl(), "--mobilepay.razorpay.key-id=rzp_test_public",
-                "--mobilepay.razorpay.key-secret=test-gateway-key", "--mobilepay.razorpay.webhook-secret=" + GATEWAY_WEBHOOK);
+                "--mobilepay.razorpay.key-secret=test-gateway-key", "--mobilepay.razorpay.webhook-secret=" + GATEWAY_WEBHOOK,
+                "--mobilepay.whatsapp.enabled=true", "--mobilepay.whatsapp.access-token=test-wa-token",
+                "--mobilepay.whatsapp.phone-number-id=1234567890", "--mobilepay.whatsapp.base-url=" + provider.baseUrl(),
+                "--mobilepay.whatsapp.gift-base-url=https://mobilepay.cafe",
+                "--mobilepay.firebase.enabled=true", "--mobilepay.firebase.project-id=mobilepay-f6898",
+                "--mobilepay.firebase.credentials-path=mobilepay-f6898-firebase-adminsdk-fbsvc-abcc372329.json");
         origin = "http://127.0.0.1:" + app.getWebServer().getPort();
         db = app.getBean(JdbcTemplate.class);
     }
 
     @AfterAll
-    static void stop() {
+    static void stop() throws IOException {
         if (app != null) ((org.springframework.context.ConfigurableApplicationContext) app).close();
         if (provider != null) provider.stop();
         if (gateway != null) gateway.stop();
         if (rabbit != null) rabbit.stop();
         if (redis != null) redis.stop();
         if (postgres != null) postgres.stop();
+        if (staffSeed != null) Files.deleteIfExists(staffSeed);
     }
 
     @BeforeEach
     void clearStubs() {
         provider.resetAll();
         gateway.resetAll();
+        gateway.stubFor(get(urlEqualTo("/workforce/jwks")).willReturn(okJson(new JWKSet(staffKey.toPublicJWK()).toString())));
     }
 
     @Test
@@ -117,7 +160,10 @@ class MobilepayApplicationTests {
         JsonNode tokens = registerAndLogin();
         String access = tokens.path("accessToken").asString();
         assertEquals(200, fetch("/api/v1/me", access).status());
-        assertEquals(403, fetch("/api/v1/admin/provider/balance", access).status());
+        assertEquals(401, fetch("/api/v1/admin/provider/balance", access).status());
+        String customerId = fetch("/api/v1/me", access).json().path("id").asString();
+        db.update("UPDATE customer_account SET role='ADMIN' WHERE id=?::uuid", customerId);
+        assertEquals(401, fetch("/api/v1/admin/provider/balance", access).status());
         assertEquals(200, fetch("/v3/api-docs", null).status());
         String refreshBody = JSON.writeValueAsString(Map.of("token", tokens.path("refreshToken").asString()));
         var rotated = send("POST", "/api/v1/auth/refresh", null, refreshBody, null);
@@ -126,6 +172,245 @@ class MobilepayApplicationTests {
         assertEquals(401, send("POST", "/api/v1/auth/refresh", null, refreshBody, null).status());
         assertEquals(401, fetch("/api/v1/me", rotated.json().path("accessToken").asString()).status());
         assertEquals(413, send("POST", "/webhooks/razorpay", null, "x".repeat(65537), null).status());
+    }
+
+    @Test
+    void seededLocalStaffPasswordsHaveSeparateRevocableSessions() throws Exception {
+        String base = "/api/v1/admin";
+        String login = base + "/auth/login";
+        var wrong = send("POST", login, null, staffLogin(LOCAL_ADMIN_EMAIL, "wrong-password"), null);
+        var missing = send("POST", login, null, staffLogin("missing-staff@example.test", "wrong-password"), null);
+        assertEquals(401, wrong.status());
+        assertEquals(401, missing.status());
+        assertEquals(wrong.json().path("code").asString(), missing.json().path("code").asString());
+
+        var signedIn = send("POST", login, null,
+                staffLogin(LOCAL_ADMIN_EMAIL.toUpperCase(java.util.Locale.ROOT), LOCAL_STAFF_PASSWORD), null);
+        assertEquals(200, signedIn.status(), signedIn.body());
+        String admin = signedIn.json().path("accessToken").asString();
+        assertEquals("SECURITY_ADMIN", fetch(base + "/me", admin).json().path("role").asString());
+        assertEquals(401, fetch("/api/v1/me", admin).status());
+        assertEquals(403, fetch(base + "/dashboard", admin).status());
+
+        String storedHash = db.queryForObject("SELECT password_hash FROM admin_local_credential WHERE email = ?",
+                String.class, LOCAL_ADMIN_EMAIL);
+        assertNotEquals(LOCAL_STAFF_PASSWORD, storedHash);
+        assertTrue(app.getBean(org.springframework.security.crypto.password.PasswordEncoder.class)
+                .matches(LOCAL_STAFF_PASSWORD, storedHash));
+        assertEquals(Crypto.sha256(Crypto.utf8(admin)), db.queryForObject(
+                "SELECT access_token_hash FROM admin_local_credential WHERE email = ?", String.class, LOCAL_ADMIN_EMAIL));
+
+        String workforceAdmin = provisionStaff("SECURITY_ADMIN");
+        UUID workforceId = UUID.fromString(fetch(base + "/me", workforceAdmin).json().path("id").asString());
+        assertEquals(2, fetch(base + "/staff", admin).json().path("items").size());
+        assertEquals(404, send("PUT", base + "/staff/" + workforceId, admin, """
+                {"role":"OPERATIONS","enabled":false,"revision":0,"reasonCode":"LOCAL_REVIEW"}
+                """, null).status());
+
+        var first = send("POST", login, null, staffLogin(LOCAL_OPERATIONS_EMAIL, LOCAL_STAFF_PASSWORD), null);
+        assertEquals(200, first.status(), first.body());
+        String oldToken = first.json().path("accessToken").asString();
+        var second = send("POST", login, null, staffLogin(LOCAL_OPERATIONS_EMAIL, LOCAL_STAFF_PASSWORD), null);
+        assertEquals(200, second.status(), second.body());
+        String current = second.json().path("accessToken").asString();
+        assertEquals(401, fetch(base + "/me", oldToken).status());
+        assertEquals(200, fetch(base + "/dashboard", current).status());
+        assertEquals(403, send("DELETE", base + "/auth/session", workforceAdmin, null, null).status());
+        assertEquals(204, send("DELETE", base + "/auth/session", current, null, null).status());
+        assertEquals(401, fetch(base + "/me", current).status());
+    }
+
+    private static String staffLogin(String email, String password) {
+        return JSON.writeValueAsString(Map.of("email", email, "password", password));
+    }
+
+    @Test
+    void staffAccessRequiresMfaAndDirectoryRoleAndRevokesImmediately() throws Exception {
+        String admin = provisionStaff("SECURITY_ADMIN");
+        String base = "/api/v1/admin";
+        String subject = unique("finance");
+        String data = JSON.writeValueAsString(Map.of("subject", subject, "role", "FINANCE", "reasonCode", "TEAM_JOIN"));
+        String finance = staffToken(subject, staffIssuer, STAFF_AUDIENCE, STAFF_ACR, "at+jwt", Instant.now());
+        assertEquals(401, fetch(base + "/me", finance).status());
+        var created = send("POST", base + "/staff", admin, data, null);
+        assertEquals(201, created.status(), created.body());
+        String id = created.json().path("id").asString();
+        assertEquals(409, send("POST", base + "/staff", admin, data, null).status());
+        assertEquals(400, send("POST", base + "/staff", admin, data.replace("FINANCE", "SECURITY_ADMIN"), null).status());
+        assertEquals("FINANCE", fetch(base + "/me", finance).json().path("role").asString());
+        assertEquals(401, fetch(base + "/me",
+                staffToken(subject, staffIssuer, STAFF_AUDIENCE, "password", "at+jwt", Instant.now())).status());
+        assertEquals(401, fetch(base + "/me",
+                staffToken(subject, staffIssuer, "wrong-audience", STAFF_ACR, "at+jwt", Instant.now())).status());
+        assertEquals(401, fetch(base + "/me",
+                staffToken(subject, staffIssuer + "/wrong", STAFF_AUDIENCE, STAFF_ACR, "at+jwt", Instant.now())).status());
+        assertEquals(401, fetch(base + "/me",
+                staffToken(subject, staffIssuer, STAFF_AUDIENCE, STAFF_ACR, "JWT", Instant.now())).status());
+        assertEquals(401, fetch(base + "/me",
+                staffToken(subject, staffIssuer, STAFF_AUDIENCE, STAFF_ACR, "at+jwt", Instant.now().minusSeconds(700))).status());
+        assertEquals(403, fetch(base + "/staff", finance).status());
+        assertEquals(403, fetch(base + "/dashboard", admin).status());
+        assertEquals(401, fetch("/api/v1/me", finance).status());
+        assertEquals(200, fetch(base + "/dashboard", finance).status());
+        assertEquals(400, fetch(base + "/dashboard?from=2020-01-01", finance).status());
+        var page = fetch(base + "/staff?limit=1", admin);
+        assertEquals(200, page.status(), page.body());
+        assertEquals(1, page.json().path("items").size());
+        assertEquals(1, fetch(base + "/staff?limit=1&cursor=" + page.json().path("nextCursor").asString(), admin)
+                .json().path("items").size());
+
+        String disable = """
+                {"role":"FINANCE","enabled":false,"revision":0,"reasonCode":"TEAM_EXIT"}
+                """;
+        assertEquals(200, send("PUT", base + "/staff/" + id, admin, disable, null).status());
+        assertEquals(401, fetch(base + "/me", finance).status());
+        assertEquals(409, send("PUT", base + "/staff/" + id, admin, disable, null).status());
+        var audit = fetch(base + "/audit?subjectId=" + id + "&action=STAFF_DISABLED", admin);
+        assertEquals(200, audit.status(), audit.body());
+        var entry = audit.json().path("items").get(0);
+        assertEquals("TEAM_EXIT", entry.path("reasonCode").asString());
+        assertEquals(fetch(base + "/me", admin).json().path("id").asString(), entry.path("staffActorId").asString());
+    }
+
+    @Test
+    void operationsCanRestrictOrdersWithoutLockingCustomersOutOfTheirAccounts() throws Exception {
+        String operations = provisionStaff("OPERATIONS");
+        String support = provisionStaff("SUPPORT");
+        String customer = registerAndLogin().path("accessToken").asString();
+        String id = fetch("/api/v1/me", customer).json().path("id").asString();
+        String customerPath = "/api/v1/admin/customers/" + id;
+        String email = db.queryForObject("SELECT email FROM customer_account WHERE id=?::uuid", String.class, id);
+        var lookup = send("POST", "/api/v1/admin/customers/search", support,
+                JSON.writeValueAsString(Map.of("email", email)), null);
+        assertEquals(200, lookup.status(), lookup.body());
+        assertEquals(id, lookup.json().path("id").asString());
+        assertFalse(lookup.body().contains(email));
+        String restricted = """
+                {"restricted":true,"revision":0,"reasonCode":"RISK_REVIEW"}
+                """;
+        assertEquals(403, send("PUT", customerPath + "/order-restriction", support, restricted, null).status());
+        var update = send("PUT", customerPath + "/order-restriction", operations, restricted, null);
+        assertEquals(200, update.status(), update.body());
+        assertTrue(update.json().path("ordersRestricted").asBoolean());
+        assertEquals(200, fetch("/api/v1/me", customer).status());
+        assertEquals(200, fetch("/api/v1/transactions", customer).status());
+        var rejected = send("POST", "/api/v1/recharge/payments", customer,
+                "{\"operatorId\":2,\"number\":\"9876543210\",\"amountMinor\":19900}", unique("restricted"));
+        assertEquals(403, rejected.status(), rejected.body());
+        assertEquals("ACCOUNT_ORDERS_RESTRICTED", rejected.json().path("code").asString());
+        assertEquals(409, send("PUT", customerPath + "/order-restriction", operations, restricted, null).status());
+        String restored = restricted.replace("true", "false").replace("0", "1");
+        assertFalse(send("PUT", customerPath + "/order-restriction", operations, restored, null)
+                .json().path("ordersRestricted").asBoolean());
+    }
+
+    @Test
+    void otpRegistersOnceCanSignBackInAndPreservesEmailVerificationPolicy() throws Exception {
+        String phone = "9888100001";
+        var challenge = delivered(phone, null);
+        var throttled = send("POST", "/api/v1/auth/otp/request", null, JSON.writeValueAsString(Map.of("phone", "+91" + phone)), null);
+        assertEquals(429, throttled.status());
+        assertEquals(1, provider.findAll(getRequestedFor(urlPathEqualTo("/sms"))).size());
+        var first = sendAsync("POST", "/api/v1/auth/otp/verify", null, challenge, null);
+        var second = sendAsync("POST", "/api/v1/auth/otp/verify", null, challenge, null);
+        var results = List.of(first.get(), second.get());
+        assertEquals(List.of(200, 400), results.stream().map(Reply::status).sorted().toList());
+        var tokens = results.stream().filter(r -> r.status() == 200).findFirst().orElseThrow().json();
+        String access = tokens.path("accessToken").asString();
+        var profile = fetch("/api/v1/me", access).json();
+        assertEquals("+91" + phone, profile.path("phone").asString());
+        assertTrue(profile.path("email").isNull());
+        assertFalse(profile.path("emailVerified").asBoolean());
+        assertEquals(profile.path("id").asString(), tokens.path("ownerId").asString());
+        allowResend(phone);
+        var login = send("POST", "/api/v1/auth/otp/verify", null, delivered(phone, null), null);
+        assertEquals(200, login.status());
+        assertEquals(profile.path("id").asString(), login.json().path("ownerId").asString());
+        var email = unique("phone") + "@example.test";
+        assertEquals(202, send("POST", "/api/v1/auth/email-verification", access,
+                JSON.writeValueAsString(Map.of("email", email)), null).status());
+        assertTrue(fetch("/api/v1/me", access).json().path("email").isNull());
+        var job = db.queryForMap("SELECT id, encrypted_message FROM recovery_mail ORDER BY run_at DESC LIMIT 1");
+        var mail = JSON.readTree(app.getBean(PayloadEncryption.class).decrypt("recovery:" + job.get("id"), (byte[]) job.get("encrypted_message")));
+        assertEquals(email, mail.path("recipient").asString());
+        assertEquals(204, send("POST", "/api/v1/auth/email-verification/confirm", access,
+                JSON.writeValueAsString(Map.of("token", mail.path("token").asString())), null).status());
+        assertTrue(fetch("/api/v1/me", access).json().path("emailVerified").asBoolean());
+    }
+
+    @Test
+    void otpResendExpiryFailureAndAttemptExhaustion() throws Exception {
+        String phone = "9888100002";
+        var old = delivered(phone, null);
+        allowResend(phone);
+        var fresh = delivered(phone, null);
+        assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, old, null).status());
+        var id = JSON.readTree(fresh).path("challengeId").asString();
+        String wrong = "0000".equals(JSON.readTree(fresh).path("code").asString()) ? "0001" : "0000";
+        for (int i = 0; i < 3; i++) {
+            assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, JSON.writeValueAsString(Map.of(
+                    "challengeId", id, "code", wrong, "deviceName", "Test")), null).status());
+        }
+        assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, fresh, null).status());
+        allowResend(phone);
+        var expired = delivered(phone, null);
+        db.update("UPDATE phone_challenge SET expires_at=now() WHERE phone=?", "+91" + phone);
+        assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, expired, null).status());
+        for (String bad : List.of("", "OK", "{\"status\":\"999\"}")) {
+            provider.stubFor(get(urlPathEqualTo("/sms")).willReturn(ok(bad)));
+            var failed = send("POST", "/api/v1/auth/otp/request", null,
+                    JSON.writeValueAsString(Map.of("phone", "98882" + String.format("%05d", bad.length()))), null);
+            assertEquals(502, failed.status(), failed.body());
+            assertEquals("SMS_DELIVERY_FAILED", failed.json().path("code").asString());
+        }
+    }
+
+    @Test
+    void linksExistingAccountOnlyFromItsVerifiedSession() throws Exception {
+        String phone = "9888100003";
+        var account = registerAndLogin();
+        String access = account.path("accessToken").asString();
+        String owner = account.path("ownerId").asString();
+        assertEquals(409, send("POST", "/api/v1/auth/phone/request", access,
+                JSON.writeValueAsString(Map.of("phone", phone)), null).status());
+        db.update("UPDATE customer_account SET email_verified_at=now() WHERE id=?::uuid", owner);
+        var body = delivered(phone, access);
+        assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, body, null).status());
+        assertEquals(401, send("POST", "/api/v1/auth/phone/verify", null, body, null).status());
+        assertEquals(400, send("POST", "/api/v1/auth/phone/verify", registerAndLogin().path("accessToken").asString(), body, null).status());
+        assertEquals(204, send("POST", "/api/v1/auth/phone/verify", access, body, null).status());
+        allowResend(phone);
+        var login = send("POST", "/api/v1/auth/otp/verify", null, delivered(phone, null), null);
+        assertEquals(200, login.status());
+        assertEquals(owner, login.json().path("ownerId").asString());
+    }
+
+    private static void allowResend(String phone) {
+        app.getBean(org.springframework.data.redis.core.StringRedisTemplate.class)
+                .delete("mobilepay:rate:otp-resend:" + Crypto.sha256(Crypto.utf8("+91" + phone)));
+    }
+
+    private static String delivered(String phone, String access) throws Exception {
+        provider.stubFor(get(urlPathEqualTo("/sms")).withQueryParam("mobile", equalTo("test"))
+                .withQueryParam("pass", equalTo("p+a&ss")).withQueryParam("restype", equalTo("json"))
+                .withQueryParam("apikey", equalTo("key")).withQueryParam("peid", equalTo("entity"))
+                .withQueryParam("templateid", equalTo("template")).withQueryParam("senderid", equalTo("PGInfo"))
+                .willReturn(okJson("{\"status\":\"000\",\"messageid\":\"accepted\"}")));
+        var reply = send("POST", access == null ? "/api/v1/auth/otp/request" : "/api/v1/auth/phone/request", access,
+                JSON.writeValueAsString(Map.of("phone", phone)), null);
+        assertEquals(202, reply.status(), reply.body());
+        assertEquals(300, reply.json().path("expiresInSeconds").asInt());
+        assertEquals(30, reply.json().path("resendAfterSeconds").asInt());
+        assertFalse(reply.json().has("code"));
+        var messages = provider.findAll(getRequestedFor(urlPathEqualTo("/sms")).withQueryParam("to", equalTo(phone)));
+        var pattern = java.util.regex.Pattern.compile("Dear User, PGInfo login verification code is ([0-9]{4})[.] This OTP is valid for 5 minutes[.] Do not share this OTP with anyone[.] - PGInfo");
+        String id = reply.json().path("challengeId").asString();
+        String mac = db.queryForObject("SELECT code_mac FROM phone_challenge WHERE challenge_id=?::uuid", String.class, id);
+        String code = messages.stream().map(sms -> pattern.matcher(sms.queryParameter("msg").firstValue()))
+                .filter(java.util.regex.Matcher::matches).map(matcher -> matcher.group(1)).filter(value -> mac.equals(
+                        Crypto.hmac(Base64.getEncoder().encodeToString(new byte[32]), Crypto.utf8("phone-otp:" + id + ":" + value))))
+                .findFirst().orElseThrow();
+        return JSON.writeValueAsString(Map.of("challengeId", id, "code", code, "deviceName", "Test phone"));
     }
 
     @Test
@@ -237,19 +522,63 @@ class MobilepayApplicationTests {
         assertEquals(204, send("POST", markRead, user, null, null).status());
         assertEquals(true, fetch("/api/v1/notifications?limit=1", user).json()
                 .path("notifications").get(0).path("read").asBoolean());
-        UUID adminId = UUID.fromString(fetch("/api/v1/me", foreign).json().path("id").asString());
-        db.update("UPDATE customer_account SET role='ADMIN' WHERE id=?", adminId);
+        String finance = provisionStaff("FINANCE");
+        String auditor = provisionStaff("AUDITOR");
         String reconcile = "/api/v1/admin/reconciliation";
-        assertEquals(3, fetch(reconcile + "/" + id + "/coverage", foreign).json().path("missingEvidence").size());
+        String payments = "/api/v1/admin/payments";
+        var search = fetch(payments + "?reference=" + charge + "&status=SUCCESS", finance);
+        assertEquals(200, search.status(), search.body());
+        assertEquals(id, search.json().path("items").get(0).path("id").asString());
+        var detail = fetch(payments + "/" + id, finance);
+        assertEquals(200, detail.status(), detail.body());
+        assertEquals("SUCCESS", detail.json().path("payment").path("status").asString());
+        assertFalse(detail.body().contains("9876543210"));
+        assertFalse(detail.body().contains("encryptedTarget"));
+        assertEquals(3, fetch(payments + "/" + id + "/ledger", auditor).json().size());
+        assertEquals(3, fetch(reconcile + "/" + id + "/coverage", finance).json().path("missingEvidence").size());
         String bankLine = JSON.writeValueAsString(Map.of("source", "BANK", "status", "SETTLED",
                 "paymentId", id, "evidenceId", unique("settled"), "externalReference", charge,
                 "amountMinor", 19900, "occurredAt", "2026-01-01T00:00:00Z"));
-        var matching = send("POST", reconcile + "/evidence", foreign, bankLine, null);
+        assertEquals(403, send("POST", reconcile + "/evidence", auditor, bankLine, null).status());
+        assertEquals("AMOUNT_MISMATCH", send("POST", reconcile + "/evidence", finance,
+                bankLine.replace("19900", "19800").replace("settled", "mismatch"), null).json().path("match").asString());
+        assertEquals(3, fetch(reconcile + "/" + id + "/coverage", finance).json().path("missingEvidence").size());
+        var matching = send("POST", reconcile + "/evidence", finance, bankLine, null);
         assertEquals(200, matching.status(), matching.body());
         assertEquals("MATCHED", matching.json().path("match").asString());
-        assertEquals("MATCHED", send("POST", reconcile + "/evidence", foreign, bankLine, null).json().path("match").asString());
-        assertEquals(409, send("POST", reconcile + "/evidence", foreign, bankLine.replace("19900", "19800"), null).status());
-        assertEquals(2, fetch(reconcile + "/" + id + "/coverage", foreign).json().path("missingEvidence").size());
+        assertEquals("MATCHED", send("POST", reconcile + "/evidence", finance, bankLine, null).json().path("match").asString());
+        assertEquals(409, send("POST", reconcile + "/evidence", finance, bankLine.replace("19900", "19800"), null).status());
+        assertEquals(2, fetch(reconcile + "/" + id + "/coverage", finance).json().path("missingEvidence").size());
+        var evidence = fetch(reconcile + "/evidence?limit=1&paymentId=" + id, auditor);
+        assertEquals(200, evidence.status(), evidence.body());
+        String nextEvidence = evidence.json().path("nextCursor").asString();
+        assertFalse(nextEvidence.isBlank());
+        assertEquals(1, fetch(reconcile + "/evidence?limit=1&paymentId=" + id + "&cursor=" + nextEvidence, auditor)
+                .json().path("items").size());
+        var csv = fetch("/api/v1/admin/reports/ledger.csv", finance);
+        assertEquals(200, csv.status(), csv.body());
+        assertTrue(csv.body().contains("CAPTURE"));
+
+        String localDispute = unique("disp_");
+        String otherDispute = unique("disp_");
+        String localRow = disputeJson(localDispute, charge);
+        String otherRow = disputeJson(otherDispute, unique("pay_"));
+        gateway.stubFor(get(urlPathEqualTo("/v1/disputes")).withQueryParam("count", equalTo("2"))
+                .withQueryParam("skip", equalTo("0")).willReturn(okJson("""
+                        {"entity":"collection","count":2,"items":[%s,%s]}
+                        """.formatted(localRow, otherRow))));
+        gateway.stubFor(get(urlEqualTo("/v1/disputes/" + localDispute)).willReturn(okJson(localRow)));
+        gateway.stubFor(get(urlEqualTo("/v1/disputes/" + otherDispute)).willReturn(okJson(otherRow)));
+        String disputePath = "/api/v1/admin/disputes";
+        var cases = fetch(disputePath + "?limit=2", finance);
+        assertEquals(200, cases.status(), cases.body());
+        assertEquals(1, cases.json().path("items").size());
+        assertEquals(id, cases.json().path("items").get(0).path("paymentId").asString());
+        assertEquals(2, cases.json().path("nextSkip").asInt());
+        assertFalse(cases.body().contains("private dispute evidence"));
+        assertEquals(200, fetch(disputePath + "/" + localDispute, finance).status());
+        assertEquals(404, fetch(disputePath + "/" + otherDispute, finance).status());
+        assertEquals(403, fetch(disputePath + "?limit=2", auditor).status());
         if (rabbitEnabled) {
             await(() -> db.queryForObject("""
                     SELECT count(*) FROM outbox_event WHERE payment_id=?::uuid AND event_type='SUCCESS' AND published_at IS NOT NULL
@@ -315,6 +644,37 @@ class MobilepayApplicationTests {
         assertEquals(204, submit("POST", "/webhooks/payonclick", webhook, headers).join().status());
         assertEquals(1, db.queryForObject("SELECT count(*) FROM webhook_delivery WHERE source='PAYONCLICK' AND delivery_id=?",
                 Integer.class, delivery));
+
+        String providerComplaintId = unique("case");
+        provider.stubFor(post(urlEqualTo("/ext/v1/bbps/complaint")).willReturn(okJson("""
+                {"success":true,"data":{"complaint_id":"%s","reference_id":"%s"}}
+                """.formatted(providerComplaintId, ref))));
+        provider.stubFor(get(urlEqualTo("/ext/v1/bbps/complaint/" + providerComplaintId)).willReturn(okJson("""
+                {"success":true,"data":{"complaint_id":"%s","complaint_status":"IN_PROGRESS"}}
+                """.formatted(providerComplaintId))));
+        var raised = send("POST", "/api/v1/bbps/complaints/" + id, user, """
+                {"type":"amount_not_adjusted","description":"Customer reported a missing adjustment"}
+                """, unique("complaint"));
+        assertEquals(202, raised.status(), raised.body());
+        assertEquals("REGISTERED", raised.json().path("status").asString());
+        String complaintId = raised.json().path("id").asString();
+        String support = provisionStaff("SUPPORT");
+        String cases = "/api/v1/admin/complaints";
+        var listed = fetch(cases + "?paymentId=" + id + "&reviewStatus=OPEN", support);
+        assertEquals(200, listed.status(), listed.body());
+        assertEquals(complaintId, listed.json().path("items").get(0).path("id").asString());
+        assertEquals("IN_PROGRESS", fetch(cases + "/" + complaintId + "/provider-status", support)
+                .json().path("providerStatus").asString());
+        String review = """
+                {"status":"ESCALATED","revision":0,"reasonCode":"PROVIDER_FOLLOWUP"}
+                """;
+        var updated = send("PUT", cases + "/" + complaintId + "/review", support, review, null);
+        assertEquals(200, updated.status(), updated.body());
+        assertEquals("ESCALATED", updated.json().path("reviewStatus").asString());
+        assertEquals("REGISTERED", updated.json().path("registrationStatus").asString());
+        assertEquals(409, send("PUT", cases + "/" + complaintId + "/review", support, review, null).status());
+        assertEquals("IN_PROGRESS", fetch("/api/v1/bbps/complaints/" + complaintId, user)
+                .json().path("providerStatus").asString());
     }
 
     @Test
@@ -348,6 +708,9 @@ class MobilepayApplicationTests {
         assertEquals(1, db.queryForObject("""
                 SELECT count(*) FROM ledger_journal WHERE payment_id=?::uuid AND event_type='PROVIDER_REVERSAL'
                 """, Integer.class, id));
+        var refunds = fetch("/api/v1/admin/refunds?reference=" + refund, provisionStaff("OPERATIONS"));
+        assertEquals(200, refunds.status(), refunds.body());
+        assertEquals("REFUNDED", refunds.json().path("items").get(0).path("status").asString());
     }
 
     @Test
@@ -394,8 +757,25 @@ class MobilepayApplicationTests {
         gatewayEvent(order, "forged");
         gatewayEvent(order, "valid");
         await(() -> "REVIEW".equals(db.queryForObject("SELECT stage FROM payment_work WHERE payment_id=?::uuid", String.class, id)));
+        String route = "/api/v1/admin/reconciliation/" + id + "/replay-read";
+        assertEquals(403, send("POST", route, provisionStaff("FINANCE"), null, null).status());
+        String staff = provisionStaff("OPERATIONS");
+        assertEquals(202, send("POST", route, staff, null, null).status());
+        await(() -> "REVIEW".equals(db.queryForObject("SELECT stage FROM payment_work WHERE payment_id=?::uuid", String.class, id)));
+        assertEquals(1, db.queryForObject("""
+                SELECT count(*) FROM audit_event WHERE subject_id=?::uuid AND staff_actor_id IS NOT NULL
+                    AND action='RECONCILIATION_READ_REPLAYED'
+                """, Integer.class, id));
         provider.verify(0, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
         assertEquals(0, db.queryForObject("SELECT count(*) FROM ledger_journal WHERE payment_id=?::uuid", Integer.class, id));
+    }
+
+    private static String disputeJson(String dispute, String capture) {
+        return """
+                {"id":"%s","entity":"dispute","payment_id":"%s","amount":19900,"currency":"INR",
+                 "amount_deducted":0,"status":"open","phase":"chargeback","reason_code":"goods_not_received",
+                 "created_at":1767225600,"respond_by":1767312000,"evidence":{"summary":"private dispute evidence"}}
+                """.formatted(dispute, capture);
     }
 
     private static void stubQuote() {
@@ -404,6 +784,274 @@ class MobilepayApplicationTests {
                         {"success":true,"data":{"operator_id":2,"service":"PREPAID","amount":199,
                         "sufficient":true,"wallet_balance":12000.00}}
                         """)));
+    }
+
+    @Test
+    void giftMeRechargeEndToEndClaimFulfillFailureCancelAndExpiry() throws Exception {
+        // 1. Setup sender (email + phone OTP user so sender also receives WhatsApp claimed/failed templates)
+        String senderPhone = "9876543211";
+        String recipientPhone = "9876543210";
+        String senderToken = loginWithPhoneOtp(senderPhone).path("accessToken").asString();
+        assertEquals(200, send("PATCH", "/api/v1/me", senderToken,
+                JSON.writeValueAsString(Map.of("displayName", "Madhav")), null).status());
+
+        // Stub WhatsApp Meta Graph API + Payonclick catalogue/quote
+        provider.stubFor(post(urlEqualTo("/v21.0/1234567890/messages")).willReturn(okJson("""
+                {"messaging_product":"whatsapp","messages":[{"id":"wamid.test123"}]}
+                """)));
+        provider.stubFor(get(urlEqualTo("/ext/v1/recharge/operators?service=PREPAID")).willReturn(okJson("""
+                {"success":true,"data":{"operators":[{"operator_id":2,"name":"Jio","service":"PREPAID","is_available":true}]}}
+                """)));
+        provider.stubFor(get(urlEqualTo("/ext/v1/recharge/quote?amount=199&operator_id=2")).willReturn(okJson("""
+                {"success":true,"data":{"service":"PREPAID","operator_id":2,"sufficient":true,"wallet_balance":12000.00}}
+                """)));
+
+        // Categories endpoint includes active RECHARGE + roadmap categories
+        var categories = fetch("/api/v1/gifts/categories", senderToken);
+        assertEquals(200, categories.status(), categories.body());
+        assertEquals("RECHARGE", categories.json().path("categories").get(0).path("code").asString());
+        assertTrue(categories.json().path("categories").get(0).path("enabled").asBoolean());
+
+        // 2. Create gift with idempotency + verify replay & conflict
+        String createKey = unique("gift-create");
+        String giftReq = JSON.writeValueAsString(Map.of(
+                "category", "RECHARGE",
+                "recipientPhone", recipientPhone,
+                "recipientName", "Rahul",
+                "occasion", "Birthday",
+                "message", "Stay connected! This one's on me.",
+                "payload", Map.of("operatorId", 2, "operatorName", "Jio", "amountMinor", 19900, "planSummary", "1.5GB/day · 28 days")
+        ));
+        String orderId = "order_" + unique("gift");
+        String chargeId = "pay_" + unique("gift");
+        stubCheckout(orderId, chargeId, 19900, 19900);
+
+        var created = send("POST", "/api/v1/gifts", senderToken, giftReq, createKey);
+        assertEquals(200, created.status(), created.body());
+        var giftJson = created.json();
+        String giftId = giftJson.path("id").asString();
+        String giftCode = giftJson.path("giftCode").asString();
+        String paymentId = giftJson.path("paymentId").asString();
+        assertTrue(giftCode.startsWith("GFT-"));
+        assertEquals("PAYMENT_PENDING", giftJson.path("status").asString());
+
+        // Idempotent replay returns exact same gift
+        var replayed = send("POST", "/api/v1/gifts", senderToken, giftReq, createKey);
+        assertEquals(200, replayed.status());
+        assertEquals(giftId, replayed.json().path("id").asString());
+
+        // Reused idempotency key with different payload fails 409
+        var conflict = send("POST", "/api/v1/gifts", senderToken, giftReq.replace("Rahul", "Amit"), createKey);
+        assertEquals(409, conflict.status());
+
+        // Wait for Razorpay order creation, then trigger capture webhook
+        await(() -> "PENDING_PAYMENT".equals(status(paymentId)));
+        gatewayEvent(orderId, "valid");
+
+        // Verify gift becomes READY_TO_CLAIM and payment stays FUNDED (Payonclick NOT submitted before claim!)
+        await(() -> "READY_TO_CLAIM".equals(giftStatus(giftCode, senderToken)));
+        assertEquals("FUNDED", status(paymentId));
+        provider.verify(0, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
+
+        // Verify public gift preview masks phone number
+        var publicPreview = fetch("/api/v1/public/gifts/" + giftCode, null);
+        assertEquals(200, publicPreview.status(), publicPreview.body());
+        assertEquals("••••••3210", publicPreview.json().path("maskedRecipientPhone").asString());
+        assertFalse(publicPreview.body().contains(recipientPhone));
+        assertEquals("Madhav", publicPreview.json().path("senderName").asString());
+
+        // Verify invitation WhatsApp template was dispatched
+        await(() -> db.queryForObject(
+                "SELECT count(*) FROM whatsapp_dispatch WHERE gift_id = ?::uuid AND template_name = 'gift_recharge_invitation' AND status = 'SENT'",
+                Integer.class, giftId) == 1);
+
+        // 3. Wrong-phone user cannot claim
+        String wrongUserToken = loginWithPhoneOtp("9876543299").path("accessToken").asString();
+        var wrongClaim = send("POST", "/api/v1/gifts/" + giftCode + "/claim", wrongUserToken, null, unique("wrong-claim"));
+        assertEquals(403, wrongClaim.status(), wrongClaim.body());
+        assertEquals("GIFT_PHONE_MISMATCH", wrongClaim.json().path("code").asString());
+
+        // 4. Recipient registers via OTP with gifted number and finds pending gift
+        String recipientToken = loginWithPhoneOtp(recipientPhone).path("accessToken").asString();
+        var receivedList = fetch("/api/v1/gifts/received", recipientToken);
+        assertEquals(200, receivedList.status(), receivedList.body());
+        assertEquals(1, receivedList.json().path("pendingClaim").size());
+        assertEquals(giftCode, receivedList.json().path("pendingClaim").get(0).path("giftCode").asString());
+
+        // 5. Recipient claims gift & Payonclick fulfills recharge
+        String ref = unique("pocgift");
+        provider.stubFor(post(urlEqualTo("/ext/v1/recharge/recharge"))
+                .willReturn(okJson(rechargeResult(paymentId, ref, "SUCCESS", false))));
+
+        String claimKey = unique("claim-key");
+        var claimed = send("POST", "/api/v1/gifts/" + giftCode + "/claim", recipientToken, null, claimKey);
+        assertEquals(200, claimed.status(), claimed.body());
+
+        // Duplicate claim with same key replays safely, different key rejects 409
+        var claimReplay = send("POST", "/api/v1/gifts/" + giftCode + "/claim", recipientToken, null, claimKey);
+        assertEquals(200, claimReplay.status());
+        var claimSecond = send("POST", "/api/v1/gifts/" + giftCode + "/claim", recipientToken, null, unique("claim-2"));
+        assertEquals(409, claimSecond.status());
+
+        await(() -> "FULFILLED".equals(giftStatus(giftCode, recipientToken)));
+        assertEquals("SUCCESS", status(paymentId));
+        assertEquals(0L, db.queryForObject("SELECT sum(signed_minor) FROM ledger_posting WHERE payment_id = ?::uuid", Long.class, paymentId));
+        provider.verify(1, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
+
+        // Verify claimed & success WhatsApp templates were sent + unified notification feed has gift alerts
+        await(() -> db.queryForObject(
+                "SELECT count(*) FROM whatsapp_dispatch WHERE gift_id = ?::uuid AND template_name IN ('gift_recharge_claimed','gift_recharge_success') AND status = 'SENT'",
+                Integer.class, giftId) == 2);
+        var senderFeed = fetch("/api/v1/notifications/feed", senderToken);
+        assertEquals(200, senderFeed.status());
+        assertTrue(senderFeed.json().path("unreadCount").asLong() >= 1);
+        assertEquals(204, send("POST", "/api/v1/notifications/read-all", senderToken, null, null).status());
+        assertEquals(0L, fetch("/api/v1/notifications/feed", senderToken).json().path("unreadCount").asLong());
+
+        // 6. Test provider failure -> automatic Razorpay refund + gift_recharge_failed template
+        String failOrder = "order_" + unique("gfail");
+        String failCharge = "pay_" + unique("gfail");
+        String failRefund = "rfnd_" + unique("gfail");
+        stubCheckout(failOrder, failCharge, 19900, 19900);
+        var failCreated = send("POST", "/api/v1/gifts", senderToken, giftReq, unique("gift-fail"));
+        String failCode = failCreated.json().path("giftCode").asString();
+        String failGiftId = failCreated.json().path("id").asString();
+        String failPaymentId = failCreated.json().path("paymentId").asString();
+        gateway.stubFor(post(urlEqualTo("/v1/payments/" + failCharge + "/refund")).willReturn(okJson("""
+                {"id":"%s","entity":"refund","payment_id":"%s","amount":19900,"receipt":"%s","currency":"INR","status":"processed"}
+                """.formatted(failRefund, failCharge, failPaymentId))));
+        await(() -> "PENDING_PAYMENT".equals(status(failPaymentId)));
+        gatewayEvent(failOrder, "valid");
+        await(() -> "READY_TO_CLAIM".equals(giftStatus(failCode, senderToken)));
+
+        provider.stubFor(post(urlEqualTo("/ext/v1/recharge/recharge"))
+                .willReturn(okJson(rechargeResult(failPaymentId, unique("pocfail"), "FAILED", true))));
+        assertEquals(200, send("POST", "/api/v1/gifts/" + failCode + "/claim", recipientToken, null, unique("claim-fail")).status());
+        await(() -> "REFUNDED".equals(giftStatus(failCode, senderToken)));
+        assertEquals(0L, db.queryForObject("SELECT sum(signed_minor) FROM ledger_posting WHERE payment_id = ?::uuid", Long.class, failPaymentId));
+        await(() -> db.queryForObject(
+                "SELECT count(*) FROM whatsapp_dispatch WHERE gift_id = ?::uuid AND template_name = 'gift_recharge_failed' AND status = 'SENT'",
+                Integer.class, failGiftId) == 1);
+
+        // 7. Test unclaimed expiry sweeper -> automatic refund
+        String expOrder = "order_" + unique("gexp");
+        String expCharge = "pay_" + unique("gexp");
+        String expRefund = "rfnd_" + unique("gexp");
+        stubCheckout(expOrder, expCharge, 19900, 19900);
+        var expCreated = send("POST", "/api/v1/gifts", senderToken, giftReq, unique("gift-exp"));
+        String expCode = expCreated.json().path("giftCode").asString();
+        String expGiftId = expCreated.json().path("id").asString();
+        String expPaymentId = expCreated.json().path("paymentId").asString();
+        gateway.stubFor(post(urlEqualTo("/v1/payments/" + expCharge + "/refund")).willReturn(okJson("""
+                {"id":"%s","entity":"refund","payment_id":"%s","amount":19900,"receipt":"%s","currency":"INR","status":"processed"}
+                """.formatted(expRefund, expCharge, expPaymentId))));
+        await(() -> "PENDING_PAYMENT".equals(status(expPaymentId)));
+        gatewayEvent(expOrder, "valid");
+        await(() -> "READY_TO_CLAIM".equals(giftStatus(expCode, senderToken)));
+        db.update("UPDATE gift_order SET expires_at = now() - interval '1 minute' WHERE id = ?::uuid", expGiftId);
+        app.getBean(com.worknai.mobilepay.modules.gifts.application.GiftLifecycleWorker.class).expireDueGifts();
+        await(() -> "REFUNDED".equals(giftStatus(expCode, senderToken)));
+        assertEquals(409, send("POST", "/api/v1/gifts/" + expCode + "/claim", recipientToken, null, unique("claim-exp")).status());
+
+        // 8. Test sender cancel unclaimed gift -> automatic refund
+        String canOrder = "order_" + unique("gcan");
+        String canCharge = "pay_" + unique("gcan");
+        String canRefund = "rfnd_" + unique("gcan");
+        stubCheckout(canOrder, canCharge, 19900, 19900);
+        var canCreated = send("POST", "/api/v1/gifts", senderToken, giftReq, unique("gift-can"));
+        String canCode = canCreated.json().path("giftCode").asString();
+        String canGiftId = canCreated.json().path("id").asString();
+        String canPaymentId = canCreated.json().path("paymentId").asString();
+        gateway.stubFor(post(urlEqualTo("/v1/payments/" + canCharge + "/refund")).willReturn(okJson("""
+                {"id":"%s","entity":"refund","payment_id":"%s","amount":19900,"receipt":"%s","currency":"INR","status":"processed"}
+                """.formatted(canRefund, canCharge, canPaymentId))));
+        await(() -> "PENDING_PAYMENT".equals(status(canPaymentId)));
+        gatewayEvent(canOrder, "valid");
+        await(() -> "READY_TO_CLAIM".equals(giftStatus(canCode, senderToken)));
+        var cancelled = send("POST", "/api/v1/gifts/" + canGiftId + "/cancel", senderToken, null, null);
+        assertEquals(200, cancelled.status(), cancelled.body());
+        assertEquals("CANCELLED", cancelled.json().path("status").asString());
+        await(() -> "REFUNDED".equals(status(canPaymentId)));
+        assertEquals(409, send("POST", "/api/v1/gifts/" + canCode + "/claim", recipientToken, null, unique("claim-can")).status());
+    }
+
+    private static String giftStatus(String code, String token) {
+        try {
+            return fetch("/api/v1/gifts/" + code, token).json().path("status").asString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    @Test
+    void multiDeviceFcmRegistrationReassignsOnUserSwitchAndCleansUpOnSessionRevoke() throws Exception {
+        var userA1 = registerAndLogin();
+        var userA2 = loginWithPhoneOtp("9876500001");
+        var userB = registerAndLogin();
+
+        String token1 = "fcm_token_device_one_" + unique("t1");
+        String token2 = "fcm_token_device_two_" + unique("t2");
+        String sessionA1 = userA1.path("sessionId").asString();
+        String accessA1 = userA1.path("accessToken").asString();
+        String sessionA2 = userA2.path("sessionId").asString();
+        String accessA2 = userA2.path("accessToken").asString();
+        String sessionB = userB.path("sessionId").asString();
+        String accessB = userB.path("accessToken").asString();
+
+        assertEquals(204, send("PUT", "/api/v1/notifications/device", accessA1,
+                JSON.writeValueAsString(Map.of("token", token1, "platform", "ANDROID",
+                        "deviceId", "dev-1", "appVersion", "1.0")), null).status());
+        assertEquals(204, send("PUT", "/api/v1/notifications/device", accessA2,
+                JSON.writeValueAsString(Map.of("token", token2, "platform", "ANDROID",
+                        "deviceId", "dev-2", "appVersion", "1.0")), null).status());
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionA1));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionA2));
+
+        // Account switch on same physical token reassigns token cleanly to User B
+        assertEquals(204, send("PUT", "/api/v1/notifications/device", accessB,
+                JSON.writeValueAsString(Map.of("token", token1, "platform", "ANDROID",
+                        "deviceId", "dev-1", "appVersion", "1.0")), null).status());
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionA1));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionB));
+
+        // Re-register device 1 for User A1 and verify revoking session removes device immediately without touching A2
+        assertEquals(204, send("PUT", "/api/v1/notifications/device", accessA1,
+                JSON.writeValueAsString(Map.of("token", token1, "platform", "ANDROID",
+                        "deviceId", "dev-1", "appVersion", "1.0")), null).status());
+        assertEquals(204, send("DELETE", "/api/v1/auth/sessions/" + sessionA1, accessA1, null, null).status());
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionA1));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionA2));
+        assertEquals(204, send("DELETE", "/api/v1/notifications/device", accessA2, null, null).status());
+        assertEquals(204, send("DELETE", "/api/v1/notifications/device", accessB, null, null).status());
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM notification_device WHERE session_id = ?::uuid",
+                Integer.class, sessionB));
+    }
+
+    private static JsonNode loginWithPhoneOtp(String tenDigitPhone) throws Exception {
+        var smsCode = new java.util.concurrent.atomic.AtomicReference<String>();
+        provider.stubFor(get(urlPathEqualTo("/sms")).willReturn(okJson("{\"status\":\"000\"}")));
+        var req = send("POST", "/api/v1/auth/otp/request", null,
+                JSON.writeValueAsString(Map.of("phone", tenDigitPhone)), null);
+        assertEquals(202, req.status(), req.body());
+        String challengeId = req.json().path("challengeId").asString();
+        var smsReq = provider.getAllServeEvents().stream()
+                .map(e -> e.getRequest().getUrl())
+                .filter(u -> u.startsWith("/sms?") && u.contains(tenDigitPhone))
+                .findFirst().orElseThrow();
+        var decoded = java.net.URLDecoder.decode(smsReq, java.nio.charset.StandardCharsets.UTF_8);
+        var m = java.util.regex.Pattern.compile("code is ([0-9]{4})").matcher(decoded);
+        assertTrue(m.find(), "OTP not found in SMS URL: " + decoded);
+        smsCode.set(m.group(1));
+        var verify = send("POST", "/api/v1/auth/otp/verify", null,
+                JSON.writeValueAsString(Map.of("challengeId", challengeId, "code", smsCode.get(), "deviceName", "Test Phone")), null);
+        assertEquals(200, verify.status(), verify.body());
+        return verify.json();
     }
 
     private static void stubCheckout(String order, String charge, int expectedAmount, int capturedAmount) {
@@ -435,6 +1083,22 @@ class MobilepayApplicationTests {
                 "X-Razorpay-Event-Id", UUID.randomUUID().toString(),
                 "X-Razorpay-Signature", valid ? Crypto.hmac(GATEWAY_WEBHOOK, Crypto.utf8(body)) : "bad")).join();
         assertEquals(valid ? 204 : 401, reply.status(), reply.body());
+    }
+
+    private static String provisionStaff(String role) throws Exception {
+        String subject = unique("staff");
+        db.update("INSERT INTO admin_staff (issuer, subject, role) VALUES (?, ?, ?)", staffIssuer, subject, role);
+        return staffToken(subject, staffIssuer, STAFF_AUDIENCE, STAFF_ACR, "at+jwt", Instant.now());
+    }
+
+    private static String staffToken(String subject, String issuer, String audience, String acr, String type, Instant issued)
+            throws Exception {
+        var claims = new JWTClaimsSet.Builder().subject(subject).issuer(issuer).audience(audience)
+                .issueTime(Date.from(issued)).expirationTime(Date.from(issued.plusSeconds(600))).claim("acr", acr).build();
+        var jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(staffKey.getKeyID())
+                .type(new JOSEObjectType(type)).build(), claims);
+        jwt.sign(new RSASSASigner(staffKey));
+        return jwt.serialize();
     }
 
     private static JsonNode registerAndLogin() throws Exception {

@@ -4,10 +4,13 @@ All mobile route prefixes start with `/api/v1`. Authenticate with `Authorization
 
 | Methods and routes | Behavior |
 | --- | --- |
+| `POST /auth/otp/request` | Send `{"phone":"+919000000001"}`. HTTP 202 returns `challengeId`, `expiresInSeconds` and `resendAfterSeconds`. Resend uses the same endpoint. |
+| `POST /auth/otp/verify` | Send `challengeId`, a four-character string `code` (preserve leading zeroes) and `deviceName`. Returns the existing session token shape plus `ownerId`. First verification creates the customer. |
+| `POST /auth/phone/request`, `/auth/phone/verify` | A signed-in customer with a verified email and no linked number can link a phone. Use the same request and confirm with `challengeId` and `code` from the same session. Success returns HTTP 204. |
 | `POST /auth/register`, `/auth/login`, `/auth/refresh` | Register with `email`, `password`, `displayName`. Log in with `email`, `password`, `deviceName`. Rotate with `token`. |
 | `POST /auth/recovery`, `/auth/recovery/reset` | Request a recovery email by `email` and reset with `token`, `password`. |
-| `POST /auth/email-verification`, `/auth/email-verification/confirm` | Logged-in customer requests email confirmation and submits the one-time `token`. |
-| `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `GET /me` | List own sessions, revoke a session, view profile and email verification. |
+| `POST /auth/email-verification`, `/auth/email-verification/confirm` | Request confirmation for the current email. A phone-only customer supplies `{"email":"address@example.com"}`. Confirm with the single-use `token` to bind that address. |
+| `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `GET /me` | List own sessions, revoke a session, view profile, nullable `email`, nullable verified `phone`, and `emailVerified`. |
 | `GET /recharge/{operators,operator,plans,quote}` | Prepaid operators, number lookup, plans by operator and circle or number, price and availability. |
 | `GET /dth/{operators,operator,plans,quote}` | DTH operators, subscriber lookup, operator packages, price and availability. |
 | `POST /recharge/payments`, `POST /dth/payments` | Create with `operatorId`, `number`, and `amountMinor`. Accepts 100–5,000,000 paise in whole rupees. |
@@ -19,6 +22,12 @@ All mobile route prefixes start with `/api/v1`. Authenticate with `Authorization
 | `POST /bbps/complaints/{paymentId}`, `GET /bbps/complaints/{id}` | Raise a complaint with `type` and `description` after successful BBPS payment, and track a registered complaint. |
 
 Use a unique `Idempotency-Key` for each intended payment or complaint. Keep it stable across retries. Create returns HTTP 202 with a MobilePay payment ID. Poll the transaction until it provides `checkoutOrderId` in `PENDING_PAYMENT`. Pass that ID, the public key, amount, and INR to Razorpay Checkout. Send the Razorpay callback fields `razorpay_payment_id` and `razorpay_signature` as `paymentId` and `signature`. Display the final status and receipt from the transaction API. [Razorpay Checkout integration](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps)
+
+## Phone sign-in configuration
+
+Apply Flyway V7 and the runtime [database grants](../../deployment/database/grants.sql) before enabling SMS. Set `SMS_ENABLED=true`, `SMS_SIMULATE=false`, and configure the `SMS_GATEWAY_*` settings in the API environment. The gateway must support HTTPS with a valid certificate. It receives the national ten-digit destination and the approved PGInfo text. The application requires a 2xx response with JSON status `"000"` before activating a challenge. Keep gateway query strings out of outbound proxy, HTTP debug, and tracing logs because this provider transmits credentials and message text in the query.
+
+Codes expire after five minutes and permit three checks. A successful resend replaces the prior challenge. The default resend delay is 30 seconds. Shared Redis limits apply per number, per IP and across the gateway. HTTP 429 includes `Retry-After`. A gateway rejection returns `SMS_DELIVERY_FAILED`. An unavailable integration returns `SMS_UNAVAILABLE`. A used, invalid, exhausted or expired code returns `OTP_INVALID_OR_EXPIRED`. Set `SMS_HOURLY_LIMIT` to the agreed gateway budget. Set `SMS_OTP_KEY` to a private base64-encoded 32-byte key, or use the default derived from the configured data key with OTP-specific input. Rotating the key invalidates outstanding codes.
 
 ## Payonclick v1 coverage
 

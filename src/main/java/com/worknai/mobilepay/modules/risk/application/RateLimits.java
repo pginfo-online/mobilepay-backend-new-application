@@ -14,6 +14,7 @@ public class RateLimits {
     private static final DefaultRedisScript<Long> WINDOW = new DefaultRedisScript<>("""
         local count = redis.call('INCR', KEYS[1])
         if count == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+        if count > tonumber(ARGV[2]) then return -math.max(1, redis.call('PTTL', KEYS[1])) end
         return count
         """, Long.class);
     private static final DefaultRedisScript<Long> SLIDING_WINDOW = new DefaultRedisScript<>("""
@@ -34,9 +35,9 @@ public class RateLimits {
 
     public void count(String scope, String subject, int maximum, long milliseconds) {
         String key = "mobilepay:rate:" + scope + ":" + Crypto.sha256(Crypto.utf8(subject));
-        long count = execute(WINDOW, key, Long.toString(milliseconds));
-        if (count > maximum) {
-            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMITED");
+        long count = execute(WINDOW, key, Long.toString(milliseconds), Integer.toString(maximum));
+        if (count < 0) {
+            throw new ApiException.Throttled(-count);
         }
     }
 

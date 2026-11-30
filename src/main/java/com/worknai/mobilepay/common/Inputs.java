@@ -23,6 +23,27 @@ public final class Inputs {
         return number;
     }
 
+    public static String canonicalIndianPhone(String raw) {
+        if (raw == null) {
+            throw ApiException.invalid("INVALID_RECIPIENT_NUMBER");
+        }
+        String compact = raw.replaceAll("[\\s()-]", "");
+        String ten = compact.replaceFirst("^(?:\\+91|91|0)(?=[6-9][0-9]{9}$)", "");
+        if (!ten.matches("[6-9][0-9]{9}")) {
+            throw ApiException.invalid("INVALID_RECIPIENT_NUMBER");
+        }
+        return "+91" + ten;
+    }
+
+    public static String localIndianPhone(String e164) {
+        return canonicalIndianPhone(e164).substring(3);
+    }
+
+    public static String maskIndianPhone(String e164) {
+        String local = localIndianPhone(e164);
+        return "••••••" + local.substring(6);
+    }
+
     public static BigDecimal rupees(long minor) {
         return BigDecimal.valueOf(minor, 2);
     }

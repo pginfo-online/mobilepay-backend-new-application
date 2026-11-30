@@ -18,6 +18,8 @@ spring:
       connection-timeout: 3000
   flyway:
     enabled: ${FLYWAY_ENABLED:true}
+    postgresql:
+      transactional-lock: false
   jpa:
     open-in-view: false
     hibernate:
@@ -94,6 +96,28 @@ springdoc:
   swagger-ui:
     enabled: false
 mobilepay:
+  sms:
+    enabled: ${SMS_ENABLED:false}
+    url: ${SMS_GATEWAY_URL:}
+    mobile: ${SMS_GATEWAY_MOBILE:}
+    password: ${SMS_GATEWAY_PASSWORD:}
+    entity-id: ${SMS_GATEWAY_PEID:}
+    template-id: ${SMS_GATEWAY_TEMPLATE_ID:}
+    api-key: ${SMS_GATEWAY_APIKEY:}
+    sender-id: ${SMS_GATEWAY_SENDER_ID:}
+    otp-key: ${SMS_OTP_KEY:${MOBILEPAY_DATA_KEY:}}
+    cooldown-seconds: ${OTP_RESEND_COOLDOWN_SECONDS:30}
+    simulate: ${SMS_SIMULATE:false}
+    hourly-limit: ${SMS_HOURLY_LIMIT:1000}
+  admin:
+    enabled: ${MOBILEPAY_ADMIN_ENABLED:false}
+    issuer: ${MOBILEPAY_ADMIN_ISSUER:}
+    jwk-set-uri: ${MOBILEPAY_ADMIN_JWK_SET_URI:}
+    audience: ${MOBILEPAY_ADMIN_AUDIENCE:}
+    required-acr: ${MOBILEPAY_ADMIN_REQUIRED_ACR:}
+    local-password:
+      enabled: ${MOBILEPAY_ADMIN_LOCAL_PASSWORD_ENABLED:false}
+      seed-file: ${MOBILEPAY_ADMIN_LOCAL_PASSWORD_SEED_FILE:}
   data-key: ${MOBILEPAY_DATA_KEY:}
   money-enabled: ${MOBILEPAY_MONEY_ENABLED:false}
   new-orders-enabled: ${MOBILEPAY_NEW_ORDERS_ENABLED:true}
@@ -120,7 +144,19 @@ mobilepay:
     daily-amount-limit-minor: ${MOBILEPAY_DAILY_AMOUNT_LIMIT_MINOR:20000000}
   firebase:
     enabled: ${FIREBASE_PUSH_ENABLED:false}
-    project-id: ${FIREBASE_PROJECT_ID:}
+    project-id: ${FIREBASE_PROJECT_ID:mobilepay-f6898}
+    credentials-path: ${FIREBASE_CREDENTIALS_PATH:mobilepay-f6898-firebase-adminsdk-fbsvc-abcc372329.json}
+  whatsapp:
+    enabled: ${WHATSAPP_ENABLED:true}
+    access-token: ${META_WHATSAPP_ACCESS_TOKEN:}
+    phone-number-id: ${META_WHATSAPP_PHONE_NUMBER_ID:}
+    api-version: ${META_WHATSAPP_API_VERSION:v21.0}
+    base-url: ${META_WHATSAPP_BASE_URL:https://graph.facebook.com}
+    gift-base-url: ${GIFT_PUBLIC_BASE_URL:https://mobilepay.cafe}
+  gifts:
+    enabled: ${GIFT_ME_ENABLED:true}
+    claim-ttl-hours: ${GIFT_CLAIM_TTL_HOURS:72}
+    reminder-delay-hours: ${GIFT_REMINDER_DELAY_HOURS:24}
   cloudinary:
     name: ${CLOUDINARY_CLOUD_NAME:}
     key: ${CLOUDINARY_API_KEY:}

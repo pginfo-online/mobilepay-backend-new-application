@@ -71,6 +71,7 @@ class RecoveryMailWorker {
         if (!config.worker().enabled()) {
             return;
         }
+        jdbc.update("DELETE FROM phone_challenge WHERE phone IN (SELECT phone FROM phone_challenge WHERE touched_at < now() - interval '10 minutes' LIMIT 1000) AND touched_at < now() - interval '10 minutes'");
         jdbc.update("DELETE FROM recovery_mail WHERE expires_at <= now()");
         jdbc.update("DELETE FROM recovery_token WHERE expires_at <= now()");
         jdbc.update("""

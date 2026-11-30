@@ -10,6 +10,17 @@ public class ApiException extends RuntimeException {
         this.status = status;
     }
 
+    public static class Throttled extends ApiException {
+        private final long seconds;
+
+        public Throttled(long milliseconds) {
+            super(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMITED");
+            this.seconds = Math.max(1, Math.ceilDiv(milliseconds, 1000L));
+        }
+
+        public long seconds() { return seconds; }
+    }
+
     public HttpStatus status() {
         return status;
     }

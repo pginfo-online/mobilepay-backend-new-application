@@ -15,6 +15,7 @@ MobilePay is a modular monolith on Java 25 and Spring Boot 4.2.0. Spring MVC han
 | Reconciliation | Unknown outcomes, evidence matching and read-only replay |
 | Risk, Audit | Account limits, atomic Redis throttles and immutable records of sensitive actions |
 | Disputes, Notifications, Reporting | BBPS complaints, identity emails and receipt archival |
+| Admin | Workforce access, support and risk controls, payment investigations, financial reporting and audit |
 
 Customer payments go through Razorpay per order. The Payonclick operator uses its independently prefunded MAIN account. The wallet module tracks the order’s captured funds until fulfillment or refund. The customer price equals the requested recharge or bill amount. Recharge provider debits are recorded separately. The planned product modules for commissions, stored-value customer balances, broader provider routing, and notification channels require their own commercial and operational decisions.
 

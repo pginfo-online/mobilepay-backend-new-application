@@ -21,3 +21,12 @@ GRANT USAGE ON SEQUENCE outbox_event_id_seq, audit_event_id_seq TO mobilepay_run
 
 GRANT SELECT, INSERT ON payment_notification_read TO mobilepay_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON notification_device, notification_push TO mobilepay_runtime;
+
+GRANT SELECT ON admin_staff TO mobilepay_runtime;
+GRANT INSERT (issuer, subject, role) ON admin_staff TO mobilepay_runtime;
+GRANT UPDATE (role, enabled, revision, updated_at) ON admin_staff TO mobilepay_runtime;
+GRANT SELECT, INSERT, UPDATE ON admin_complaint_review TO mobilepay_runtime;
+GRANT UPDATE (orders_restricted, order_restriction_revision) ON customer_account TO mobilepay_runtime;
+
+GRANT UPDATE (phone, email) ON customer_account TO mobilepay_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON phone_challenge TO mobilepay_runtime;

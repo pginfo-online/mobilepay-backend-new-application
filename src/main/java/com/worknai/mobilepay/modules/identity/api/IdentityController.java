@@ -62,9 +62,10 @@ class IdentityController {
 
     @PostMapping("/email-verification")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    void requestVerification(@AuthenticationPrincipal CustomerPrincipal user) {
+    void requestVerification(@AuthenticationPrincipal CustomerPrincipal user, @Valid @RequestBody(required = false) Recovery input) {
         limits.count("email-verification", user.id().toString(), 3, 60_000);
-        identity.requestEmailVerification(user.id());
+        if (input != null) limits.count("verification-email", Inputs.email(input.email()), 5, 3_600_000);
+        identity.requestEmailVerification(user.id(), input == null ? null : Inputs.email(input.email()));
     }
 
     @PostMapping("/email-verification/confirm")

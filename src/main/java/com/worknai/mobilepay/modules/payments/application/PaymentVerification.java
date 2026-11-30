@@ -3,6 +3,7 @@ package com.worknai.mobilepay.modules.payments.application;
 import com.worknai.mobilepay.common.Inputs;
 import com.worknai.mobilepay.infrastructure.http.ProviderHttp;
 import com.worknai.mobilepay.modules.payments.domain.Payment;
+import com.worknai.mobilepay.modules.providers.application.ServiceKind;
 import java.math.BigDecimal;
 import tools.jackson.databind.JsonNode;
 
@@ -46,11 +47,11 @@ final class PaymentVerification {
         return reference;
     }
 
-    static boolean recipientAndAmount(JsonNode response, Payment payment, JsonNode target) {
+    static boolean recipientAndAmount(JsonNode response, Payment payment, JsonNode target, ServiceKind expectedKind) {
         if (minor(response.path("amount")) != payment.amountMinor()) {
             throw ProviderHttp.invalidResponse();
         }
-        if (payment.kind().isBill()) {
+        if (expectedKind.isBill()) {
             if (!response.path("biller_id").isString()) {
                 return false;
             }
@@ -62,7 +63,7 @@ final class PaymentVerification {
         if (!response.path("number").isString() || !response.path("operator_id").isIntegralNumber() || !response.path("service").isString()) {
             return false;
         }
-        if (!payment.kind().name().equals(response.path("service").asString()) || target != null
+        if (!expectedKind.name().equals(response.path("service").asString()) || target != null
                 && (!target.path("number").asString().equals(response.path("number").asString())
                 || response.path("operator_id").asInt(-1) != target.path("operator").asInt())) {
             throw ProviderHttp.invalidResponse();

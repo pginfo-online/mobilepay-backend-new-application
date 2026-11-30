@@ -56,4 +56,20 @@ public class PaymentWork {
                 WHERE payment_id = ? AND lease_token = ?
                 """, stage.name(), Timestamp.from(runAt), attempt, claim.paymentId(), claim.token());
     }
+
+    public boolean reopenForFulfillment(UUID paymentId) {
+        return jdbc.update("""
+                UPDATE payment_work
+                SET stage = 'SEND_PROVIDER', run_at = now(), attempt = 0, lease_token = NULL, lease_until = NULL
+                WHERE payment_id = ? AND stage = 'DONE'
+                """, paymentId) == 1;
+    }
+
+    public boolean triggerRefundFromDone(UUID paymentId) {
+        return jdbc.update("""
+                UPDATE payment_work
+                SET stage = 'START_REFUND', run_at = now(), attempt = 0, lease_token = NULL, lease_until = NULL
+                WHERE payment_id = ? AND stage = 'DONE'
+                """, paymentId) == 1;
+    }
 }

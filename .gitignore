@@ -35,4 +35,5 @@ build/
 .env
 .env.*
 !.env.example
+*firebase-adminsdk*.json
 .DS_Store

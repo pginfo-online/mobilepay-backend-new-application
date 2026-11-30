@@ -13,8 +13,10 @@ import org.hibernate.annotations.Immutable;
 public class CustomerProfile {
     @Id
     private UUID id;
-    @Column(nullable = false, length = 254)
+    @Column(length = 254)
     private String email;
+    @Column(length = 13)
+    private String phone;
     @Column(name = "display_name", nullable = false, length = 80)
     private String displayName;
     @Column(nullable = false, length = 12)
@@ -26,6 +28,7 @@ public class CustomerProfile {
     protected CustomerProfile() {}
 
     public UUID id() { return id; }
+    public String phone() { return phone; }
     public String email() { return email; }
     public String displayName() { return displayName; }
     public String role() { return role; }

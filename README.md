@@ -50,6 +50,7 @@ java -version
 
 Use Java 25. Maven runs through the included wrapper. The test suite uses WireMock and isolated PostgreSQL, Redis, and RabbitMQ containers when Docker is available. For isolated services started outside Docker, supply `MOBILEPAY_TEST_DB_URL`, `MOBILEPAY_TEST_REDIS_URL`, optional `MOBILEPAY_TEST_DB_USER` and `MOBILEPAY_TEST_DB_PASSWORD`, and optional `MOBILEPAY_TEST_RABBITMQ_URL`. Use a disposable test database. The suite creates accounts, payments, and journal entries. The read-only k6 scenario is in `deployment/load/read-only.js`.
 
+- [Admin API architecture, permissions, and rollout](docs/admin-module.md)
 - [Mobile API and Payonclick endpoint mapping](docs/api-contracts/mobile-and-payonclick.md)
 - [Workflow and module boundaries](docs/architecture/payments.md)
 - [Database ownership and recovery](docs/database/postgresql.md)

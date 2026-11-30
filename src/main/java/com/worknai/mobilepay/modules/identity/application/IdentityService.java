@@ -63,16 +63,20 @@ public class IdentityService {
         var account = jdbc.query("SELECT id, password_hash FROM customer_account WHERE email = ? FOR UPDATE",
                 (row, index) -> new Account(row.getObject(1, UUID.class), row.getString(2)), email)
                 .stream().findFirst().orElse(null);
-        boolean matches = encoder.matches(password, account == null ? dummyHash : account.passwordHash());
-        if (!matches || account == null) {
+        boolean matches = encoder.matches(password, account == null || account.passwordHash() == null ? dummyHash : account.passwordHash());
+        if (!matches || account == null || account.passwordHash() == null) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS");
         }
+        return startSession(account.id(), device);
+    }
+
+    Tokens startSession(UUID owner, String device) {
         UUID session = UUID.randomUUID();
         Instant expiry = clock.instant().plus(SESSION_LIFETIME);
         jdbc.update("INSERT INTO auth_session (id, owner_id, device_name, expires_at) VALUES (?, ?, ?, ?)",
-                session, account.id(), device.strip(), Timestamp.from(expiry));
-        audit.record(account.id(), session, "SESSION_STARTED");
-        return issue(session, expiry);
+                session, owner, device.strip(), Timestamp.from(expiry));
+        audit.record(owner, session, "SESSION_STARTED");
+        return issue(owner, session, expiry);
     }
 
     @Transactional
@@ -95,7 +99,7 @@ public class IdentityService {
         }
         jdbc.update("UPDATE auth_token SET used_at = now() WHERE hash = ?", hash);
         jdbc.update("DELETE FROM auth_token WHERE session_id = ? AND kind = 'ACCESS'", active.id());
-        return Optional.of(issue(active.id(), active.expires()));
+        return Optional.of(issue(active.owner(), active.id(), active.expires()));
     }
 
     public Optional<CustomerPrincipal> authenticate(String token) {
@@ -124,8 +128,19 @@ public class IdentityService {
     public void revoke(UUID owner, UUID session, String action) {
         if (jdbc.update("UPDATE auth_session SET revoked_at = now() WHERE id = ? AND owner_id = ? AND revoked_at IS NULL",
                 session, owner) == 1) {
+            jdbc.update("DELETE FROM notification_device WHERE session_id = ?", session);
             audit.record(owner, session, action);
         }
+    }
+
+    @Transactional
+    public void updateDisplayName(UUID owner, String displayName) {
+        String clean = displayName.strip();
+        if (clean.length() < 2 || clean.length() > 80) {
+            throw ApiException.invalid("INVALID_DISPLAY_NAME");
+        }
+        jdbc.update("UPDATE customer_account SET display_name = ? WHERE id = ?", clean, owner);
+        audit.record(owner, owner, "PROFILE_UPDATED");
     }
 
     @Transactional
@@ -141,7 +156,7 @@ public class IdentityService {
     }
 
     @Transactional
-    public void requestEmailVerification(UUID owner) {
+    public void requestEmailVerification(UUID owner, String proposed) {
         if (config.mailFrom().isBlank() || config.dataKey().isBlank()) {
             throw ApiException.unavailable("EMAIL_VERIFICATION_UNAVAILABLE");
         }
@@ -149,20 +164,30 @@ public class IdentityService {
                 SELECT email FROM customer_account WHERE id = ? AND email_verified_at IS NULL FOR UPDATE
                 """, String.class, owner);
         if (!emails.isEmpty()) {
-            enqueueEmailAction(owner, emails.getFirst(), "VERIFY");
+            String address = emails.getFirst() != null ? emails.getFirst() : proposed;
+            if (address == null) throw ApiException.invalid("EMAIL_REQUIRED");
+            jdbc.update("DELETE FROM recovery_token WHERE owner_id = ? AND purpose = 'VERIFY'", owner);
+            enqueueEmailAction(owner, address, "VERIFY");
         }
     }
 
     @Transactional
     public void confirmEmail(UUID owner, String token) {
         lockAccount(owner);
-        if (jdbc.update("""
+        var targets = jdbc.queryForList("""
                 DELETE FROM recovery_token WHERE hash = ? AND owner_id = ? AND purpose = 'VERIFY' AND expires_at > now()
-                """, hash(token), owner) != 1) {
-            throw ApiException.invalid("INVALID_VERIFICATION_TOKEN");
+                RETURNING target_email
+                """, String.class, hash(token), owner);
+        if (targets.isEmpty()) throw ApiException.invalid("INVALID_VERIFICATION_TOKEN");
+        try {
+            jdbc.update("""
+                    UPDATE customer_account SET email = coalesce(email, ?), email_verified_at = coalesce(email_verified_at, now())
+                    WHERE id = ?
+                    """, targets.getFirst(), owner);
+        } catch (org.springframework.dao.DuplicateKeyException taken) {
+            throw ApiException.conflict("EMAIL_ALREADY_IN_USE");
         }
         jdbc.update("DELETE FROM recovery_token WHERE owner_id = ? AND purpose = 'VERIFY'", owner);
-        jdbc.update("UPDATE customer_account SET email_verified_at = coalesce(email_verified_at, now()) WHERE id = ?", owner);
         audit.record(owner, owner, "EMAIL_VERIFIED");
     }
 
@@ -170,8 +195,8 @@ public class IdentityService {
         UUID message = UUID.randomUUID();
         String token = Crypto.token();
         Timestamp expires = Timestamp.from(clock.instant().plusSeconds(900));
-        jdbc.update("INSERT INTO recovery_token (hash, owner_id, purpose, expires_at) VALUES (?, ?, ?, ?)",
-                hash(token), owner, purpose, expires);
+        jdbc.update("INSERT INTO recovery_token (hash, owner_id, purpose, expires_at, target_email) VALUES (?, ?, ?, ?, ?)",
+                hash(token), owner, purpose, expires, "VERIFY".equals(purpose) ? email : null);
         byte[] payload = mapper.writeValueAsBytes(Map.of("recipient", email, "token", token, "purpose", purpose));
         jdbc.update("INSERT INTO recovery_mail (id, encrypted_message, expires_at) VALUES (?, ?, ?)",
                 message, encryption.encrypt("recovery:" + message, payload), expires);
@@ -195,10 +220,11 @@ public class IdentityService {
         jdbc.update("DELETE FROM recovery_token WHERE owner_id = ? AND purpose = 'RESET'", owner);
         jdbc.update("UPDATE customer_account SET password_hash = ?, email_verified_at = coalesce(email_verified_at, now()) WHERE id = ?", encoder.encode(password), owner);
         jdbc.update("UPDATE auth_session SET revoked_at = now() WHERE owner_id = ? AND revoked_at IS NULL", owner);
+        jdbc.update("DELETE FROM notification_device d USING auth_session s WHERE s.id = d.session_id AND s.owner_id = ?", owner);
         audit.record(owner, owner, "PASSWORD_RESET");
     }
 
-    private Tokens issue(UUID session, Instant expires) {
+    private Tokens issue(UUID owner, UUID session, Instant expires) {
         String access = Crypto.token();
         String refresh = Crypto.token();
         Instant accessExpiry = clock.instant().plus(ACCESS_LIFETIME);
@@ -208,7 +234,7 @@ public class IdentityService {
         jdbc.update("""
                 INSERT INTO auth_token (hash, session_id, kind, expires_at) VALUES (?, ?, 'ACCESS', ?), (?, ?, 'REFRESH', ?)
                 """, hash(access), session, Timestamp.from(accessExpiry), hash(refresh), session, Timestamp.from(expires));
-        return new Tokens(access, refresh, accessExpiry, expires, session);
+        return new Tokens(access, refresh, accessExpiry, expires, session, owner);
     }
 
     private String hash(String token) {
@@ -216,7 +242,7 @@ public class IdentityService {
     }
 
     public record Tokens(String accessToken, String refreshToken, Instant accessExpiresAt, Instant refreshExpiresAt,
-                         UUID sessionId) {}
+                         UUID sessionId, UUID ownerId) {}
     public record Session(UUID id, String deviceName, Instant createdAt, Instant expiresAt) {}
     private record Account(UUID id, String passwordHash) {}
     private record Refresh(UUID id, UUID owner, Instant expires, boolean used) {}

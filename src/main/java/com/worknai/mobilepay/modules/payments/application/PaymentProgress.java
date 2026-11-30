@@ -14,12 +14,13 @@ import com.worknai.mobilepay.modules.wallet.application.OrderWallet;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.util.UUID;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
-class PaymentProgress {
+public class PaymentProgress {
     private final JdbcTemplate jdbc;
     private final PaymentStore store;
     private final PaymentWork work;
@@ -29,11 +30,12 @@ class PaymentProgress {
     private final MeterRegistry meters;
     private final Receipts receipts;
     private final PaymentNotifications notifications;
+    private final ObjectProvider<GiftFulfillmentBridge> giftBridge;
     private final Clock clock;
 
     PaymentProgress(JdbcTemplate jdbc, PaymentStore store, PaymentWork work, OrderWallet wallet, AuditLog audit,
                     ReconciliationIssues reconciliation, MeterRegistry meters, Clock clock, Receipts receipts,
-                    PaymentNotifications notifications) {
+                    PaymentNotifications notifications, ObjectProvider<GiftFulfillmentBridge> giftBridge) {
         this.jdbc = jdbc;
         this.store = store;
         this.work = work;
@@ -43,6 +45,7 @@ class PaymentProgress {
         this.meters = meters;
         this.receipts = receipts;
         this.notifications = notifications;
+        this.giftBridge = giftBridge;
         this.clock = clock;
     }
 
@@ -171,6 +174,44 @@ class PaymentProgress {
             notifications.enqueue(event, id, status.name());
             audit.record(null, id, "PAYMENT_" + status.name());
             meters.counter("mobilepay.payment.transition", "status", status.name()).increment();
+            var bridge = giftBridge.getIfAvailable();
+            if (bridge != null) {
+                store.byId(id).filter(p -> p.kind().isGift()).ifPresent(payment -> {
+                    if (status == PaymentStatus.FUNDED) {
+                        bridge.onPaymentFunded(payment);
+                    } else {
+                        bridge.onPaymentStatusChanged(payment, status);
+                    }
+                });
+            }
+        }
+    }
+
+    @Transactional
+    public void initiateGiftRefund(UUID paymentId, String issue) {
+        Payment payment = store.byId(paymentId).orElseThrow();
+        if (!payment.kind().isGift() || payment.status() != PaymentStatus.FUNDED) {
+            return;
+        }
+        jdbc.update("UPDATE payment SET last_issue = ? WHERE id = ?", issue, paymentId);
+        clearTarget(paymentId);
+        if (jdbc.update("UPDATE payment SET status = 'FAILED', updated_at = now() WHERE id = ? AND status = 'FUNDED'",
+                paymentId) == 1) {
+            Long event = jdbc.queryForObject("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'FAILED') RETURNING id",
+                    Long.class, paymentId);
+            notifications.enqueue(event, paymentId, "FAILED");
+            audit.record(null, paymentId, "PAYMENT_FAILED");
+            meters.counter("mobilepay.payment.transition", "status", "FAILED").increment();
+        }
+        if (work.triggerRefundFromDone(paymentId)) {
+            jdbc.update("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'WORK_AVAILABLE')", paymentId);
+        }
+    }
+
+    @Transactional
+    public void wakeGiftFulfillment(UUID paymentId) {
+        if (work.reopenForFulfillment(paymentId)) {
+            jdbc.update("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'WORK_AVAILABLE')", paymentId);
         }
     }
 }

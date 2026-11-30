@@ -64,12 +64,14 @@ public class PaymentSignals {
             default -> null;
         };
         if (stage == null || jdbc.update("""
-                UPDATE payment_work SET stage = ?, run_at = now(), attempt = 0
-                WHERE payment_id = ? AND stage = 'REVIEW' AND lease_token IS NULL
-                """, stage, paymentId) != 1) {
+                UPDATE payment_work AS w SET stage = ?, run_at = now(), attempt = 0
+                FROM payment AS p
+                WHERE w.payment_id = ? AND p.id = w.payment_id AND w.stage = 'REVIEW' AND w.lease_token IS NULL
+                  AND p.status = ? AND p.order_id IS NOT DISTINCT FROM ? AND p.refund_id IS NOT DISTINCT FROM ?
+                """, stage, paymentId, payment.status().name(), payment.orderId(), payment.refundId()) != 1) {
             throw ApiException.conflict("READ_REPLAY_UNAVAILABLE");
         }
-        audit.record(actor, paymentId, "RECONCILIATION_READ_REPLAYED");
+        audit.recordStaff(actor, paymentId, "RECONCILIATION_READ_REPLAYED");
         signal(paymentId);
     }
 

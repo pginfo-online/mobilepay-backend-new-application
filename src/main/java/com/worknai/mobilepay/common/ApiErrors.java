@@ -23,7 +23,12 @@ class ApiErrors {
 
     @ExceptionHandler(ApiException.class)
     ResponseEntity<ProblemDetail> handle(ApiException exception) {
-        return problem(exception.status(), exception.getMessage());
+        var reply = problem(exception.status(), exception.getMessage());
+        if (exception instanceof ApiException.Throttled limited) {
+            return ResponseEntity.status(exception.status()).header("Retry-After", Long.toString(limited.seconds()))
+                    .body(reply.getBody());
+        }
+        return reply;
     }
 
     @ExceptionHandler({MethodArgumentNotValidException.class, HandlerMethodValidationException.class,

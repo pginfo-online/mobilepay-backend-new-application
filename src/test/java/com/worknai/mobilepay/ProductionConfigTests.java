@@ -3,6 +3,7 @@ package com.worknai.mobilepay;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.worknai.mobilepay.config.MobilePayProperties;
+import com.worknai.mobilepay.modules.admin.application.LocalStaffPasswords;
 import java.net.URI;
 import java.util.Base64;
 import java.util.List;
@@ -83,6 +84,20 @@ class ProductionConfigTests {
                     props.cors().allowedOrigins());
             assertEquals(URI.create("https://payonclick.in"), props.payonclick().url());
         });
+    }
+
+    @Test
+    void localPasswordAuthCannotBeEnabledInStagingOrProduction() {
+        for (String profile : List.of("prod", "staging")) {
+            new ApplicationContextRunner()
+                    .withInitializer(context -> context.getEnvironment().setActiveProfiles("local", profile))
+                    .withUserConfiguration(LocalStaffPasswords.class)
+                    .withPropertyValues("mobilepay.admin.local-password.enabled=true")
+                    .run(context -> {
+                        assertNull(context.getStartupFailure());
+                        assertTrue(context.getBeansOfType(LocalStaffPasswords.class).isEmpty());
+                    });
+        }
     }
 
     @Configuration

@@ -26,6 +26,10 @@ public class OrderLimits {
     }
 
     public void check(UUID owner, long amount) {
+        if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT orders_restricted FROM customer_account WHERE id = ?",
+                Boolean.class, owner))) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "ACCOUNT_ORDERS_RESTRICTED");
+        }
         var usage = jdbc.queryForObject("""
                 SELECT count(*) AS orders, coalesce(sum(amount_minor), 0) AS total
                 FROM payment WHERE owner_id = ? AND created_at > now() - interval '24 hours'
