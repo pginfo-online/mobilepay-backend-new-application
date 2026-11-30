@@ -1,6 +1,6 @@
 # MobilePay backend
 
-MobilePay exposes prepaid recharge, DTH recharge, and Bharat Connect bill payments through Payonclick. Customers fund each order through Razorpay Checkout. PostgreSQL owns the order, balance postings, and recovery state. Redis protects authentication and the provider quota and caches public catalog data. RabbitMQ delivers durable payment events from a PostgreSQL outbox.
+MobilePay exposes prepaid recharge, DTH recharge, and Bharat Connect bill payments through Payonclick. Customers fund each order through Cashfree Checkout. PostgreSQL owns the order, balance postings, and recovery state. Redis protects authentication and the provider quota and caches public catalog data. RabbitMQ delivers durable payment events from a PostgreSQL outbox.
 
 ## Run locally
 
@@ -13,7 +13,7 @@ docker compose up --build
 
 Open [Swagger UI](http://localhost:8080/swagger-ui/index.html). Readiness is available at [localhost:8080/actuator/health/readiness](http://localhost:8080/actuator/health/readiness). PostgreSQL, Redis, and RabbitMQ stay on the Compose network.
 
-The default configuration starts with payment creation disabled. Set `MOBILEPAY_DATA_KEY` using `openssl rand -base64 32` to enable encrypted bill fetch contexts. To run end to end, set Payonclick and Razorpay credentials and webhook secrets and enable `MOBILEPAY_MONEY_ENABLED`. Use Razorpay test credentials for development and confirm Payonclick’s environment with your account manager. Its published URL is a production origin.
+The default configuration starts with payment creation disabled. Set `MOBILEPAY_DATA_KEY` using `openssl rand -base64 32` to enable encrypted bill fetch contexts. To run end to end, configure Payonclick credentials and its webhook secret, set `CASHFREE_KEY_ID`, `CASHFREE_KEY_SECRET` and `CASHFREE_ENVIRONMENT` on the API and worker, and enable `MOBILEPAY_MONEY_ENABLED`. Use Cashfree test credentials for development and confirm Payonclick’s environment with your account manager. Its published URL is a production origin.
 
 Start the optional monitoring services with `docker compose --profile monitoring up -d`. Grafana is available on loopback at [localhost:3000](http://localhost:3000).
 

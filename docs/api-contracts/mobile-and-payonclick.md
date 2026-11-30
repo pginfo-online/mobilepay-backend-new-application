@@ -17,11 +17,11 @@ All mobile route prefixes start with `/api/v1`. Authenticate with `Authorization
 | `GET /bbps/categories`, `/bbps/billers`, `/bbps/billers/{id}` | Browse categories, search billers, get the exact customer parameter definitions. |
 | `POST /bbps/fetch` | Fetch with `billerId`, 10-digit `mobileNumber` and `customerParams` containing `paramName` and `paramValue`. Returns an owned, expiring `contextId`. |
 | `POST /bbps/payments` | Create with `contextId` and `amountMinor`. Accepts 100–20,000,000 paise, subject to fetched amount rules. |
-| `GET /checkout/config`, `POST /checkout/{id}/confirm` | Get the public Razorpay key and signal payment after verifying the Checkout signature on `paymentId`. |
+| `GET /checkout/{id}/session`, `POST /checkout/{id}/confirm` | Fetch the authenticated owner’s order ID, payment session ID and environment. An empty confirmation POST requests server verification. |
 | `GET /transactions`, `/transactions/{id}`, `/transactions/{id}/receipt` | Owner-scoped history, status, and receipts. History uses `limit` and an opaque `cursor`. |
 | `POST /bbps/complaints/{paymentId}`, `GET /bbps/complaints/{id}` | Raise a complaint with `type` and `description` after successful BBPS payment, and track a registered complaint. |
 
-Use a unique `Idempotency-Key` for each intended payment or complaint. Keep it stable across retries. Create returns HTTP 202 with a MobilePay payment ID. Poll the transaction until it provides `checkoutOrderId` in `PENDING_PAYMENT`. Pass that ID, the public key, amount, and INR to Razorpay Checkout. Send the Razorpay callback fields `razorpay_payment_id` and `razorpay_signature` as `paymentId` and `signature`. Display the final status and receipt from the transaction API. [Razorpay Checkout integration](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps)
+Use a unique `Idempotency-Key` for each intended payment or complaint. Keep it stable across retries. Create returns HTTP 202 with a MobilePay payment ID. Poll the transaction until it provides `checkoutOrderId` in `PENDING_PAYMENT`. Fetch the checkout session, open Cashfree Android Checkout and request confirmation on callback. Display the status and receipt from the transaction API. [Cashfree Android Checkout](https://www.cashfree.com/docs/payments/online/mobile/android)
 
 ## Phone sign-in configuration
 
@@ -48,7 +48,7 @@ The checked-in [Postman collection](../Payonclick-API-v1.postman_collection.json
 
 Payonclick requires request HMAC over the exact raw path, query, and body digest, with a fresh nonce for every request. Money APIs require the approved server egress IP, appropriate key permissions, and the account’s TPIN. BBPS fetch returns a 15-minute token for exact and eligible ad-hoc payments. For exact bills, MobilePay requires the fetched amount and observes the supplied minimum where applicable. BBPS status checks begin at least 120 seconds after submission. Recharge uses whole rupees at Payonclick and starts post-submission polling after at least 35 seconds. [Signing](https://payonclick.in/developer/reference/request-signing) · [BBPS](https://payonclick.in/developer/reference/bbps-overview) · [Recharge](https://payonclick.in/developer/reference/recharge-overview)
 
-Callback routes are `POST /webhooks/payonclick` and `POST /webhooks/razorpay`. Use the provider-configured HTTPS URL and keep raw bytes intact at the reverse proxy. Payonclick signs the body in `X-POC-Signature` and embeds its delivery ID in the signed envelope. Razorpay signs the raw body in `X-Razorpay-Signature`. MobilePay deduplicates by Payonclick delivery ID or Razorpay raw body digest and verifies money state through provider APIs. [Payonclick webhooks](https://payonclick.in/developer/reference/webhooks) · [Razorpay webhooks](https://razorpay.com/docs/webhooks/validate-test/)
+Callback routes are `POST /webhooks/payonclick` and `POST /webhooks/cashfree`. Use the provider-configured HTTPS URL and keep raw bytes intact at the reverse proxy. Payonclick signs the body in `X-POC-Signature` and embeds its delivery ID in the signed envelope. Cashfree sends Base64 HMAC-SHA256 of `x-webhook-timestamp` followed by the raw body in `x-webhook-signature`. MobilePay deduplicates by Payonclick delivery ID or Cashfree raw body digest and verifies money state through provider APIs. [Payonclick webhooks](https://payonclick.in/developer/reference/webhooks) · [Cashfree webhooks](https://www.cashfree.com/docs/api-reference/webhooks/payloads-and-signatures)
 
 ## Payment updates
 

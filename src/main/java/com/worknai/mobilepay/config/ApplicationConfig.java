@@ -28,7 +28,7 @@ class ApplicationConfig {
             throw new IllegalStateException("MOBILEPAY_DATA_KEY must be a base64 encoded 32-byte key");
         }
         validateOrigin(properties.payonclick().url(), publicDeployment);
-        validateOrigin(properties.razorpay().url(), publicDeployment);
+        validateOrigin(properties.cashfree().url(), publicDeployment);
         for (String origin : properties.cors().allowedOrigins()) {
             if ("*".equals(origin)) {
                 throw new IllegalStateException("Wildcard CORS origin is not allowed");
@@ -42,9 +42,9 @@ class ApplicationConfig {
         }
         if (properties.moneyEnabled() && (!properties.payonclick().configured()
                 || !properties.payonclick().tpin().matches("[0-9]{4,8}")
-                || properties.razorpay().keyId().isBlank() || properties.razorpay().keySecret().isBlank()
-                || properties.payonclick().webhookSecret().isBlank() || properties.razorpay().webhookSecret().isBlank())) {
-            throw new IllegalStateException("Money movement requires Payonclick and Razorpay credentials and webhook secrets");
+                || properties.cashfree().keyId().isBlank() || properties.cashfree().keySecret().isBlank()
+                || properties.payonclick().webhookSecret().isBlank())) {
+            throw new IllegalStateException("Money movement requires Payonclick and Cashfree credentials and webhook secrets");
         }
         if (properties.moneyEnabled() && properties.requireVerifiedEmail()
                 && (properties.mailFrom().isBlank() || environment.getProperty("spring.mail.host", "").isBlank())) {
@@ -71,6 +71,16 @@ class ApplicationConfig {
     org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler receiptScheduler() {
         var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("mobilepay-receipts-");
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(25);
+        return scheduler;
+    }
+
+    @Bean
+    org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler notificationScheduler() {
+        var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(4);
+        scheduler.setThreadNamePrefix("mobilepay-notifications-");
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
         scheduler.setAwaitTerminationSeconds(25);
         return scheduler;

@@ -1,109 +1,45 @@
 package com.worknai.mobilepay.modules.admin.application;
 
 import com.worknai.mobilepay.common.ApiException;
-import com.worknai.mobilepay.infrastructure.http.ProviderFailure;
-import com.worknai.mobilepay.infrastructure.http.ProviderHttp;
-import com.worknai.mobilepay.modules.admin.persistence.AdminPayments;
-import com.worknai.mobilepay.modules.disputes.application.DisputeGateway;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
-import tools.jackson.databind.JsonNode;
 
 @Service
 public class GatewayDisputes {
-    public static final String DISPUTE_ID = "disp_[A-Za-z0-9]{1,70}";
-    private static final String CAPTURE_ID = "pay_[A-Za-z0-9]{1,70}";
-    private static final String CODE = "[A-Za-z0-9_-]{1,80}";
+    public static final String DISPUTE_ID = "[0-9]{1,32}";
+    private final JdbcTemplate jdbc;
 
-    private final DisputeGateway gateway;
-    private final AdminPayments payments;
-
-    GatewayDisputes(DisputeGateway gateway, AdminPayments payments) {
-        this.gateway = gateway;
-        this.payments = payments;
+    GatewayDisputes(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
     }
 
+    private static final String SELECT = """
+            SELECT d.*, p.id AS payment FROM cashfree_dispute d
+            JOIN payment p ON p.order_id = d.order_id AND p.capture_id = d.capture_id
+            """;
+
+    private static final RowMapper<Dispute> ROW = (rs, row) -> {
+        var deadline = rs.getTimestamp("respond_by");
+        return new Dispute(rs.getString("id"), rs.getObject("payment", UUID.class), rs.getString("capture_id"),
+                rs.getLong("amount_minor"), null, "INR", rs.getString("status"), rs.getString("phase"),
+                rs.getString("reason"), rs.getTimestamp("created_at").toInstant(),
+                deadline == null ? null : deadline.toInstant());
+    };
+
     public Page list(int limit, int skip) {
-        try {
-            var reply = gateway.disputes(limit, skip);
-            var items = reply.path("items");
-            if (!"collection".equals(reply.path("entity").asString()) || !items.isArray() || items.size() > limit) {
-                throw ProviderHttp.invalidResponse();
-            }
-            List<String> captures = new ArrayList<>(items.size());
-            for (var item : items) {
-                captures.add(field(item, "payment_id", CAPTURE_ID));
-            }
-            var local = payments.byCaptureIds(captures);
-            List<Dispute> disputes = new ArrayList<>();
-            for (int i = 0; i < items.size(); i++) {
-                String capture = captures.get(i);
-                UUID paymentId = local.get(capture);
-                if (paymentId != null) {
-                    disputes.add(dispute(items.get(i), capture, paymentId));
-                }
-            }
-            return new Page(List.copyOf(disputes), items.size() == limit ? skip + items.size() : null);
-        } catch (ProviderFailure failure) {
-            throw failure.onRead();
-        }
+        var rows = jdbc.query(SELECT + " ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?", ROW, limit + 1, skip);
+        return rows.size() > limit ? new Page(List.copyOf(rows.subList(0, limit)), skip + limit) : new Page(rows, null);
     }
 
     public Dispute get(String id) {
-        try {
-            var reply = gateway.dispute(id);
-            if (!id.equals(field(reply, "id", DISPUTE_ID))) {
-                throw ProviderHttp.invalidResponse();
-            }
-            String capture = field(reply, "payment_id", CAPTURE_ID);
-            UUID paymentId = payments.byCaptureIds(List.of(capture)).get(capture);
-            if (paymentId == null) {
-                throw ApiException.missing();
-            }
-            return dispute(reply, capture, paymentId);
-        } catch (ProviderFailure failure) {
-            throw failure.onRead();
-        }
+        return jdbc.query(SELECT + " WHERE d.id = ?", ROW, id).stream().findFirst().orElseThrow(ApiException::missing);
     }
 
-    private Dispute dispute(JsonNode row, String capture, UUID paymentId) {
-        if (!"dispute".equals(row.path("entity").asString()) || !"INR".equals(row.path("currency").asString())) {
-            throw ProviderHttp.invalidResponse();
-        }
-        JsonNode deadline = row.path("respond_by");
-        return new Dispute(field(row, "id", DISPUTE_ID), paymentId, capture, number(row.path("amount")),
-                number(row.path("amount_deducted")), "INR", field(row, "status", CODE), field(row, "phase", CODE),
-                field(row, "reason_code", CODE), date(row.path("created_at")),
-                deadline.isNull() || deadline.isMissingNode() ? null : date(deadline));
-    }
-
-    private String field(JsonNode row, String name, String pattern) {
-        var value = row.path(name);
-        if (!value.isTextual() || !value.asString().matches(pattern)) {
-            throw ProviderHttp.invalidResponse();
-        }
-        return value.asString();
-    }
-
-    private long number(JsonNode value) {
-        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 0) {
-            throw ProviderHttp.invalidResponse();
-        }
-        return value.longValue();
-    }
-
-    private Instant date(JsonNode value) {
-        long seconds = number(value);
-        if (seconds > 253_402_300_799L) {
-            throw ProviderHttp.invalidResponse();
-        }
-        return Instant.ofEpochSecond(seconds);
-    }
-
-    public record Dispute(String id, UUID paymentId, String captureId, long amountMinor, long deductedAmountMinor,
+    public record Dispute(String id, UUID paymentId, String captureId, long amountMinor, Long deductedAmountMinor,
                           String currency, String status, String phase, String reasonCode, Instant createdAt,
                           Instant respondBy) {}
     public record Page(List<Dispute> items, Integer nextSkip) {}

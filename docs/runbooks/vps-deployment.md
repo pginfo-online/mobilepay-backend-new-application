@@ -170,7 +170,7 @@ sudo chmod 0640 /etc/mobilepay/api.env /etc/mobilepay/worker.env
 ```
 
 Edit `/etc/mobilepay/api.env` and `/etc/mobilepay/worker.env`:
-- Set the **exact same** `MOBILEPAY_DATA_KEY`, `DATABASE_*`, `REDIS_URL`, `RABBITMQ_URL` (or set `MOBILEPAY_RABBIT_ENABLED=false` and `MANAGEMENT_HEALTH_RABBIT_ENABLED=false` if not running RabbitMQ), `PAYONCLICK_*`, `RAZORPAY_*`, and SMTP (`SPRING_MAIL_HOST`, `MOBILEPAY_MAIL_FROM`, etc.).
+- Set the **exact same** `MOBILEPAY_DATA_KEY`, `DATABASE_*`, `REDIS_URL`, `RABBITMQ_URL` (or set `MOBILEPAY_RABBIT_ENABLED=false` and `MANAGEMENT_HEALTH_RABBIT_ENABLED=false` if not running RabbitMQ), `PAYONCLICK_*`, `CASHFREE_*`, and SMTP (`SPRING_MAIL_HOST`, `MOBILEPAY_MAIL_FROM`, etc.).
 - Note: in `prod` profile, `mobilepay.require-verified-email=true`. When `MOBILEPAY_MONEY_ENABLED=true`, `SPRING_MAIL_HOST` and `MOBILEPAY_MAIL_FROM` **must** be non-blank or startup validation fails.
 - Keep `MOBILEPAY_MONEY_ENABLED=false` during initial smoke tests, then switch to `true` when ready for live/sandbox payments.
 
@@ -272,10 +272,10 @@ curl -sS -X POST https://mobilepayapi.pginfo.business/api/v1/auth/login \
   -d '{"email":"verify@pginfo.business","password":"StrongTestPassword!2026","deviceName":"vps-smoke-check"}'
 
 # Webhook signature verification check (invalid signature must return 401)
-curl -i -X POST https://mobilepayapi.pginfo.business/webhooks/razorpay \
+curl -i -X POST https://mobilepayapi.pginfo.business/webhooks/cashfree \
   -H 'Content-Type: application/json' \
-  -H 'X-Razorpay-Event-Id: smoke-1' \
-  -H 'X-Razorpay-Signature: invalid' \
+  -H 'x-webhook-timestamp: 1700000000000' \
+  -H 'x-webhook-signature: invalid' \
   -d '{}'
 ```
 

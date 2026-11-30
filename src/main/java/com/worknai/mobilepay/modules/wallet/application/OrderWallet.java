@@ -6,7 +6,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class OrderWallet {
-    private static final String GATEWAY = "RAZORPAY_CLEARING";
+    private static final String GATEWAY = "CASHFREE_CLEARING";
     private static final String SALES = "SERVICE_REVENUE";
     private static final String COST = "PROVIDER_COST";
     private static final String PROVIDER = "PAYONCLICK_PREFUND";

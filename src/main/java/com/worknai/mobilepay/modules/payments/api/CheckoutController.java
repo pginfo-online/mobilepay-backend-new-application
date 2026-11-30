@@ -1,21 +1,22 @@
 package com.worknai.mobilepay.modules.payments.api;
 
 import com.worknai.mobilepay.common.ApiException;
-import com.worknai.mobilepay.common.Crypto;
 import com.worknai.mobilepay.config.MobilePayProperties;
+import com.worknai.mobilepay.infrastructure.http.ProviderFailure;
 import com.worknai.mobilepay.modules.payments.application.PaymentSignals;
+import com.worknai.mobilepay.modules.payments.application.PaymentVerification;
+import com.worknai.mobilepay.modules.payments.domain.PaymentGateway;
 import com.worknai.mobilepay.modules.payments.domain.PaymentView;
 import com.worknai.mobilepay.modules.payments.infrastructure.PaymentStore;
 import com.worknai.mobilepay.security.CustomerPrincipal;
-import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Pattern;
+import jakarta.servlet.http.HttpServletResponse;
 import java.time.Clock;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import tools.jackson.databind.JsonNode;
 
 @RestController
 @RequestMapping("/api/v1/checkout")
@@ -24,26 +25,42 @@ class CheckoutController {
     private final PaymentSignals signals;
     private final MobilePayProperties properties;
     private final Clock clock;
+    private final PaymentGateway gateway;
 
-    CheckoutController(PaymentStore store, PaymentSignals signals, MobilePayProperties properties, Clock clock) {
+    CheckoutController(PaymentStore store, PaymentSignals signals, MobilePayProperties properties, Clock clock, PaymentGateway gateway) {
+        this.gateway = gateway;
         this.store = store;
         this.signals = signals;
         this.properties = properties;
         this.clock = clock;
     }
 
-    @GetMapping("/config")
-    Map<String, String> config() {
-        if (!properties.moneyEnabled()) {
-            throw ApiException.unavailable("CHECKOUT_UNAVAILABLE");
+    @GetMapping("/{id}/session")
+    Map<String, String> session(@AuthenticationPrincipal CustomerPrincipal customer, @PathVariable UUID id,
+                                HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        if (!properties.moneyEnabled()) throw ApiException.unavailable("CHECKOUT_UNAVAILABLE");
+        var payment = store.owned(customer.id(), id).orElseThrow(ApiException::missing);
+        if (!id.toString().equals(PaymentView.of(payment, clock.instant()).checkoutOrderId())) {
+            throw ApiException.conflict("CHECKOUT_CLOSED");
         }
-        return Map.of("keyId", properties.razorpay().keyId(), "currency", "INR");
+        JsonNode order;
+        try {
+            order = gateway.order(id);
+            PaymentVerification.order(order, payment);
+        } catch (ProviderFailure failure) {
+            throw failure.onRead();
+        }
+        String session = order.path("payment_session_id").asString("");
+        if (!"ACTIVE".equals(order.path("order_status").asString()) || session.isBlank()) {
+            throw ApiException.conflict("CHECKOUT_CLOSED");
+        }
+        return Map.of("orderId", payment.orderId(), "paymentSessionId", session, "environment", properties.cashfree().environment());
     }
 
     @PostMapping("/{id}/confirm")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    PaymentView confirm(@AuthenticationPrincipal CustomerPrincipal customer, @PathVariable UUID id,
-                        @RequestBody @Valid Confirmation confirmation) {
+    PaymentView confirm(@AuthenticationPrincipal CustomerPrincipal customer, @PathVariable UUID id) {
         if (!properties.moneyEnabled()) {
             throw ApiException.unavailable("CHECKOUT_UNAVAILABLE");
         }
@@ -51,15 +68,7 @@ class CheckoutController {
         if (payment.orderId() == null) {
             throw ApiException.conflict("ORDER_NOT_READY");
         }
-        String expected = Crypto.hmac(properties.razorpay().keySecret(),
-                Crypto.utf8(payment.orderId() + "|" + confirmation.paymentId()));
-        if (!Crypto.equalsSecret(expected, confirmation.signature())) {
-            throw ApiException.invalid("INVALID_CHECKOUT_SIGNATURE");
-        }
         signals.captureHint(id);
         return PaymentView.of(payment, clock.instant());
     }
-
-    record Confirmation(@NotBlank @Pattern(regexp = "pay_[A-Za-z0-9]{1,70}") String paymentId,
-                        @NotBlank @Pattern(regexp = "[a-f0-9]{64}") String signature) {}
 }

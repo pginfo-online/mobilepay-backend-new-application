@@ -30,3 +30,6 @@ GRANT UPDATE (orders_restricted, order_restriction_revision) ON customer_account
 
 GRANT UPDATE (phone, email) ON customer_account TO mobilepay_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON phone_challenge TO mobilepay_runtime;
+
+GRANT SELECT, INSERT ON cashfree_dispute TO mobilepay_runtime;
+GRANT UPDATE (status, phase, reason, updated_at, respond_by) ON cashfree_dispute TO mobilepay_runtime;

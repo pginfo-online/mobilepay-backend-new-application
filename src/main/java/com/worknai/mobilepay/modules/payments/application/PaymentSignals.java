@@ -8,6 +8,7 @@ import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.JsonNode;
 
 @Service
 public class PaymentSignals {
@@ -23,7 +24,7 @@ public class PaymentSignals {
 
     @Transactional
     public void captureWebhook(String delivery, String orderId) {
-        if (remember("RAZORPAY", delivery)) {
+        if (remember("CASHFREE", delivery)) {
             store.byOrder(orderId).ifPresent(payment -> wakeCapture(payment.id()));
         }
     }
@@ -73,6 +74,29 @@ public class PaymentSignals {
         }
         audit.recordStaff(actor, paymentId, "RECONCILIATION_READ_REPLAYED");
         signal(paymentId);
+    }
+
+    @Transactional
+    public void dispute(JsonNode data) {
+        var dispute = data.path("dispute");
+        var order = data.path("order_details");
+        if (!"INR".equals(dispute.path("dispute_amount_currency").asString())
+                || !dispute.path("dispute_id").asString("").matches("[0-9]{1,32}")) {
+            throw ApiException.invalid("INVALID_DISPUTE");
+        }
+        jdbc.update("""
+                INSERT INTO cashfree_dispute (id, order_id, capture_id, amount_minor, status, phase, reason,
+                    created_at, updated_at, respond_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, NULLIF(?, '')::timestamptz)
+                ON CONFLICT (id) DO UPDATE SET status = excluded.status, phase = excluded.phase,
+                    reason = excluded.reason, updated_at = excluded.updated_at, respond_by = excluded.respond_by
+                WHERE excluded.updated_at > cashfree_dispute.updated_at
+                  AND excluded.order_id = cashfree_dispute.order_id AND excluded.capture_id = cashfree_dispute.capture_id
+                """, dispute.path("dispute_id").asString(), order.path("order_id").asString(),
+                order.path("cf_payment_id").asString(), PaymentVerification.minor(dispute.path("dispute_amount")),
+                dispute.path("dispute_status").asString(), dispute.path("dispute_type").asString(),
+                dispute.path("reason_code").asString(), dispute.path("created_at").asString(),
+                dispute.path("updated_at").asString(), dispute.path("respond_by").asString(""));
     }
 
     private boolean remember(String source, String delivery) {

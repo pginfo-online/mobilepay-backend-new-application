@@ -76,6 +76,9 @@ public class PaymentOrders {
             throw ApiException.unavailable("NEW_ORDERS_PAUSED");
         }
         limits.check(owner, amount);
+        if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT phone IS NOT NULL FROM customer_account WHERE id = ?", Boolean.class, owner))) {
+            throw ApiException.conflict("CUSTOMER_PHONE_REQUIRED");
+        }
         UUID id = UUID.randomUUID();
         Instant deadline = expires == null ? clock.instant().plus(Duration.ofMinutes(30)) : expires;
         if (!deadline.isAfter(clock.instant().plusSeconds(30))) {

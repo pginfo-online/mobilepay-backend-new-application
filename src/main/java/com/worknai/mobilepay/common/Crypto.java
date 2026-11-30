@@ -27,10 +27,14 @@ public final class Crypto {
     }
 
     public static String hmac(String secret, byte[] bytes) {
+        return HexFormat.of().formatHex(hmacBytes(secret, bytes));
+    }
+
+    public static byte[] hmacBytes(String secret, byte[] bytes) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(utf8(secret), "HmacSHA256"));
-            return HexFormat.of().formatHex(mac.doFinal(bytes));
+            return mac.doFinal(bytes);
         } catch (GeneralSecurityException exception) {
             throw new IllegalStateException(exception);
         }

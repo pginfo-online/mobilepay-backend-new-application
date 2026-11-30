@@ -7,35 +7,25 @@ import com.worknai.mobilepay.modules.providers.application.ServiceKind;
 import java.math.BigDecimal;
 import tools.jackson.databind.JsonNode;
 
-final class PaymentVerification {
+public final class PaymentVerification {
     private PaymentVerification() {}
 
-    static String order(JsonNode value, Payment payment) {
-        String id = value.path("id").asString("");
-        if (!id.matches("order_[A-Za-z0-9]{1,70}") || !"order".equals(value.path("entity").asString())
-                || !payment.id().toString().equals(value.path("receipt").asString())
-                || !matchesInr(value, payment.amountMinor())) {
+    public static String order(JsonNode value, Payment payment) {
+        String id = value.path("order_id").asString("");
+        if (!payment.id().toString().equals(id) || !"INR".equals(value.path("order_currency").asString())
+                || minor(value.path("order_amount")) != payment.amountMinor()) {
             throw ProviderHttp.invalidResponse();
         }
         return id;
     }
 
     static boolean captured(JsonNode value, Payment payment) {
-        String id = value.path("id").asString("");
-        if (!id.matches("pay_[A-Za-z0-9]{1,70}") || !"payment".equals(value.path("entity").asString())
-                || !payment.orderId().equals(value.path("order_id").asString())
-                || !matchesInr(value, payment.amountMinor()) || !"captured".equals(value.path("status").asString())
-                || !value.path("captured").asBoolean(false)) {
-            return false;
-        }
-        JsonNode refunded = value.path("amount_refunded");
-        return refunded.isIntegralNumber() && refunded.canConvertToLong() && refunded.longValue() == 0;
-    }
-
-    private static boolean matchesInr(JsonNode value, long amount) {
-        JsonNode actual = value.path("amount");
-        return "INR".equals(value.path("currency").asString()) && actual.isIntegralNumber()
-                && actual.canConvertToLong() && actual.longValue() == amount;
+        return value.path("cf_payment_id").asString("").matches("[0-9]{1,32}")
+                && payment.orderId().equals(value.path("order_id").asString())
+                && "SUCCESS".equals(value.path("payment_status").asString())
+                && "INR".equals(value.path("payment_currency").asString())
+                && minor(value.path("payment_amount")) == payment.amountMinor()
+                && value.path("is_captured").asBoolean(false);
     }
 
     static String providerReference(JsonNode response, Payment payment) {
@@ -71,7 +61,7 @@ final class PaymentVerification {
         return true;
     }
 
-    static long minor(JsonNode value) {
+    public static long minor(JsonNode value) {
         try {
             if (value.isTextual() || value.isNumber()) {
                 return new BigDecimal(value.asString()).movePointRight(2).longValueExact();

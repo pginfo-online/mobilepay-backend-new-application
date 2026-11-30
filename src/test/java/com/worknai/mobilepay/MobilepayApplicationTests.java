@@ -125,8 +125,8 @@ class MobilepayApplicationTests {
                 "--mobilepay.worker.interval=150", "--mobilepay.payonclick.url=" + provider.baseUrl(),
                 "--mobilepay.payonclick.key-id=pk_integration_test", "--mobilepay.payonclick.signing-secret=" + PROVIDER_KEY,
                 "--mobilepay.payonclick.tpin=4123", "--mobilepay.payonclick.webhook-secret=" + PROVIDER_WEBHOOK,
-                "--mobilepay.razorpay.url=" + gateway.baseUrl(), "--mobilepay.razorpay.key-id=rzp_test_public",
-                "--mobilepay.razorpay.key-secret=test-gateway-key", "--mobilepay.razorpay.webhook-secret=" + GATEWAY_WEBHOOK,
+                "--mobilepay.cashfree.environment=sandbox", "--mobilepay.cashfree.sandbox-loopback=" + gateway.baseUrl().replace("localhost", "127.0.0.1"),
+                "--mobilepay.cashfree.key-id=test-client", "--mobilepay.cashfree.key-secret=" + GATEWAY_WEBHOOK,
                 "--mobilepay.whatsapp.enabled=true", "--mobilepay.whatsapp.access-token=test-wa-token",
                 "--mobilepay.whatsapp.phone-number-id=1234567890", "--mobilepay.whatsapp.base-url=" + provider.baseUrl(),
                 "--mobilepay.whatsapp.gift-base-url=https://mobilepay.cafe",
@@ -171,7 +171,7 @@ class MobilepayApplicationTests {
         assertEquals(401, fetch("/api/v1/me", access).status());
         assertEquals(401, send("POST", "/api/v1/auth/refresh", null, refreshBody, null).status());
         assertEquals(401, fetch("/api/v1/me", rotated.json().path("accessToken").asString()).status());
-        assertEquals(413, send("POST", "/webhooks/razorpay", null, "x".repeat(65537), null).status());
+        assertEquals(413, send("POST", "/webhooks/cashfree", null, "x".repeat(65537), null).status());
     }
 
     @Test
@@ -415,7 +415,7 @@ class MobilepayApplicationTests {
 
     @Test
     void emailVerificationTokenBelongsToOneCustomerAndIsSingleUse() throws Exception {
-        String user = registerAndLogin().path("accessToken").asString();
+        String user = fundedCustomer();
         String foreign = registerAndLogin().path("accessToken").asString();
         assertFalse(fetch("/api/v1/me", user).json().path("emailVerified").asBoolean());
         assertEquals(202, send("POST", "/api/v1/auth/email-verification", user, null, null).status());
@@ -431,7 +431,7 @@ class MobilepayApplicationTests {
 
     @Test
     void mapsAdHocBillAndSignsTheEncodedCatalogueQuery() throws Exception {
-        String user = registerAndLogin().path("accessToken").asString();
+        String user = fundedCustomer();
         provider.stubFor(get(urlPathEqualTo("/ext/v1/bbps/billers"))
                 .withQueryParam("q", equalTo("Adani & Sons"))
                 .willReturn(okJson("""
@@ -459,12 +459,11 @@ class MobilepayApplicationTests {
 
     @Test
     void concurrentRechargeProducesOneOrderOneFulfillmentAndBalancedPostings() throws Exception {
-        String order = unique("order_");
-        String charge = unique("pay_");
+        String charge = Long.toString(System.nanoTime());
         String ref = unique("RCG");
-        stubCheckout(order, charge, 19900, 19900);
+        stubCheckout(charge, 19900, 19900);
         stubQuote();
-        String user = registerAndLogin().path("accessToken").asString();
+        String user = fundedCustomer();
         String foreign = registerAndLogin().path("accessToken").asString();
         String key = UUID.randomUUID().toString();
         var requests = new ArrayList<CompletableFuture<Reply>>();
@@ -490,10 +489,22 @@ class MobilepayApplicationTests {
                 .withRequestBody(matchingJsonPath("$.client_reference", equalTo(id)))
                 .willReturn(okJson(rechargeResult(id, ref, "SUCCESS", false))));
         await(() -> status(id).equals("PENDING_PAYMENT"));
-        gatewayEvent(order, "valid");
+        String checkoutPath = "/api/v1/checkout/" + id;
+        gateway.stubFor(get(urlEqualTo("/pg/orders/" + id)).inScenario("checkout-session")
+                .whenScenarioStateIs("Started").willSetStateTo("Opened")
+                .willReturn(okJson(JSON.writeValueAsString(Map.of("order_id", id, "order_amount", 199,
+                        "order_currency", "INR", "order_status", "ACTIVE", "payment_session_id", "test-session")))));
+        assertEquals(404, fetch(checkoutPath + "/session", foreign).status());
+        assertEquals(404, send("POST", checkoutPath + "/confirm", foreign, null, null).status());
+        var session = fetch(checkoutPath + "/session", user);
+        assertEquals(200, session.status(), session.body());
+        assertEquals("test-session", session.json().path("paymentSessionId").asString());
+        assertEquals("sandbox", session.json().path("environment").asString());
+        assertEquals(202, send("POST", checkoutPath + "/confirm", user, null, null).status());
+        gatewayEvent(id, "valid");
         await(() -> status(id).equals("SUCCESS"));
-        gateway.verify(1, postRequestedFor(urlEqualTo("/v1/orders"))
-                .withRequestBody(matchingJsonPath("$.receipt", equalTo(id))));
+        gateway.verify(1, postRequestedFor(urlEqualTo("/pg/orders"))
+                .withRequestBody(matchingJsonPath("$.order_id", equalTo(id))));
         provider.verify(1, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
         var sent = provider.findAll(postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge"))).getFirst();
         assertEquals(PayonclickClient.sign(PROVIDER_KEY, "POST", "/ext/v1/recharge/recharge", "",
@@ -559,22 +570,16 @@ class MobilepayApplicationTests {
         assertEquals(200, csv.status(), csv.body());
         assertTrue(csv.body().contains("CAPTURE"));
 
-        String localDispute = unique("disp_");
-        String otherDispute = unique("disp_");
-        String localRow = disputeJson(localDispute, charge);
-        String otherRow = disputeJson(otherDispute, unique("pay_"));
-        gateway.stubFor(get(urlPathEqualTo("/v1/disputes")).withQueryParam("count", equalTo("2"))
-                .withQueryParam("skip", equalTo("0")).willReturn(okJson("""
-                        {"entity":"collection","count":2,"items":[%s,%s]}
-                        """.formatted(localRow, otherRow))));
-        gateway.stubFor(get(urlEqualTo("/v1/disputes/" + localDispute)).willReturn(okJson(localRow)));
-        gateway.stubFor(get(urlEqualTo("/v1/disputes/" + otherDispute)).willReturn(okJson(otherRow)));
+        String localDispute = "12345678";
+        String otherDispute = "98765432";
+        signedEvent(disputeJson(localDispute, id, charge), true);
+        signedEvent(disputeJson(otherDispute, id, "98765"), true);
         String disputePath = "/api/v1/admin/disputes";
         var cases = fetch(disputePath + "?limit=2", finance);
         assertEquals(200, cases.status(), cases.body());
         assertEquals(1, cases.json().path("items").size());
         assertEquals(id, cases.json().path("items").get(0).path("paymentId").asString());
-        assertEquals(2, cases.json().path("nextSkip").asInt());
+        assertTrue(cases.json().path("nextSkip").isNull() || cases.json().path("nextSkip").isMissingNode());
         assertFalse(cases.body().contains("private dispute evidence"));
         assertEquals(200, fetch(disputePath + "/" + localDispute, finance).status());
         assertEquals(404, fetch(disputePath + "/" + otherDispute, finance).status());
@@ -589,16 +594,15 @@ class MobilepayApplicationTests {
 
     @Test
     void billFetchTokenIsScopedAndUncertainSubmissionIsRecoveredByOriginalReference() throws Exception {
-        String order = unique("order_");
-        String charge = unique("pay_");
+        String charge = Long.toString(System.nanoTime());
         String ref = unique("BBP");
-        stubCheckout(order, charge, 110250, 110250);
+        stubCheckout(charge, 110250, 110250);
         provider.stubFor(post(urlEqualTo("/ext/v1/bbps/bill/fetch")).willReturn(okJson("""
                 {"success":true,"data":{"biller_id":"RELI00000MUM03","biller_name":"Adani Electricity",
                 "bill_token":"opaque-provider-token","allow_manual_amount":false,"fetch_status":"SUCCESS",
                 "bill":{"bill_amount":1102.50,"minimum_due":""},"expires_in":900}}
                 """)));
-        String user = registerAndLogin().path("accessToken").asString();
+        String user = fundedCustomer();
         String foreign = registerAndLogin().path("accessToken").asString();
         var fetched = send("POST", "/api/v1/bbps/fetch", user, """
                 {"billerId":"RELI00000MUM03","mobileNumber":"9876543210",
@@ -624,7 +628,7 @@ class MobilepayApplicationTests {
                 "biller_id":"RELI00000MUM03","bbps_txn_id":"NETWORK123","refunded":false}}
                 """.formatted(ref, id))));
         await(() -> status(id).equals("PENDING_PAYMENT"));
-        gatewayEvent(order, "valid");
+        gatewayEvent(id, "valid");
         await(() -> status(id).equals("UNKNOWN_PROVIDER"));
         assertTrue(db.queryForObject("SELECT run_at > now() + interval '115 seconds' FROM payment_work WHERE payment_id=?::uuid",
                 Boolean.class, id));
@@ -679,12 +683,10 @@ class MobilepayApplicationTests {
 
     @Test
     void confirmedProviderFailureRefundsOnlyTheVerifiedCapture() throws Exception {
-        String order = unique("order_");
-        String charge = unique("pay_");
-        String refund = unique("rfnd_");
-        stubCheckout(order, charge, 19900, 19900);
+        String charge = Long.toString(System.nanoTime());
+        stubCheckout(charge, 19900, 19900);
         stubQuote();
-        String user = registerAndLogin().path("accessToken").asString();
+        String user = fundedCustomer();
         var created = send("POST", "/api/v1/recharge/payments", user, """
                 {"operatorId":2,"number":"9876543210","amountMinor":19900}
                 """, unique("refund"));
@@ -692,70 +694,63 @@ class MobilepayApplicationTests {
         String id = created.json().path("id").asString();
         provider.stubFor(post(urlEqualTo("/ext/v1/recharge/recharge")).willReturn(okJson(
                 rechargeResult(id, unique("RCG"), "FAILED", true))));
-        gateway.stubFor(post(urlEqualTo("/v1/payments/" + charge + "/refund"))
-                .withHeader("X-Refund-Idempotency", equalTo(id))
-                .willReturn(okJson("""
-                        {"id":"%s","entity":"refund","payment_id":"%s","currency":"INR",
-                        "amount":19900,"receipt":"%s","status":"processed"}
-                        """.formatted(refund, charge, id))));
+        stubRefund(id, charge);
         await(() -> status(id).equals("PENDING_PAYMENT"));
-        gatewayEvent(order, "valid");
+        gatewayEvent(id, "valid");
         await(() -> status(id).equals("REFUNDED"));
-        gateway.verify(1, postRequestedFor(urlEqualTo("/v1/payments/" + charge + "/refund")));
+        gateway.verify(1, postRequestedFor(urlEqualTo("/pg/orders/" + id + "/refunds")));
         assertEquals(1, db.queryForObject("""
                 SELECT count(*) FROM ledger_journal WHERE payment_id=?::uuid AND event_type='CUSTOMER_REFUND'
                 """, Integer.class, id));
         assertEquals(1, db.queryForObject("""
                 SELECT count(*) FROM ledger_journal WHERE payment_id=?::uuid AND event_type='PROVIDER_REVERSAL'
                 """, Integer.class, id));
-        var refunds = fetch("/api/v1/admin/refunds?reference=" + refund, provisionStaff("OPERATIONS"));
+        var refunds = fetch("/api/v1/admin/refunds?reference=" + id, provisionStaff("OPERATIONS"));
         assertEquals(200, refunds.status(), refunds.body());
         assertEquals("REFUNDED", refunds.json().path("items").get(0).path("status").asString());
     }
 
     @Test
-    void dthOrderRecoversAnUncertainRazorpayCreateByReceipt() throws Exception {
-        String order = unique("order_");
+    void dthOrderRecoversAnUncertainCashfreeCreateByOrderId() throws Exception {
         provider.stubFor(get(urlPathEqualTo("/ext/v1/recharge/quote"))
                 .withQueryParam("operator_id", equalTo("104"))
                 .willReturn(okJson("""
                         {"success":true,"data":{"operator_id":104,"service":"DTH","amount":350,"sufficient":true}}
                         """)));
-        gateway.stubFor(post(urlEqualTo("/v1/orders")).willReturn(aResponse().withFault(Fault.EMPTY_RESPONSE)));
-        String user = registerAndLogin().path("accessToken").asString();
+        gateway.stubFor(post(urlEqualTo("/pg/orders")).willReturn(aResponse().withFault(Fault.EMPTY_RESPONSE)));
+        String user = fundedCustomer();
         var created = send("POST", "/api/v1/dth/payments", user, """
                 {"operatorId":104,"number":"1234567890","amountMinor":35000}
                 """, unique("dth"));
         assertEquals(202, created.status(), created.body());
         String id = created.json().path("id").asString();
-        gateway.stubFor(get(urlPathEqualTo("/v1/orders")).withQueryParam("receipt", equalTo(id)).willReturn(okJson("""
-                {"items":[{"id":"%s","entity":"order","amount":35000,"currency":"INR","receipt":"%s"}]}
-                """.formatted(order, id))));
+        gateway.stubFor(get(urlEqualTo("/pg/orders/" + id)).willReturn(okJson("""
+                {"order_id":"%s","order_amount":350,"order_currency":"INR"}
+                """.formatted(id))));
         await(() -> "LOOKUP_ORDER".equals(db.queryForObject("""
                 SELECT (SELECT stage FROM payment_work WHERE payment_id=?::uuid AND lease_token IS NULL)
                 """, String.class, id)));
         advance(id);
         await(() -> status(id).equals("PENDING_PAYMENT"));
-        assertEquals(order, fetch("/api/v1/transactions/" + id, user).json().path("checkoutOrderId").asString());
-        gateway.verify(1, postRequestedFor(urlEqualTo("/v1/orders"))
-                .withRequestBody(matchingJsonPath("$.receipt", equalTo(id))));
+        assertEquals(id, fetch("/api/v1/transactions/" + id, user).json().path("checkoutOrderId").asString());
+        gateway.verify(1, postRequestedFor(urlEqualTo("/pg/orders"))
+                .withRequestBody(matchingJsonPath("$.order_id", equalTo(id))));
         provider.verify(0, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
     }
 
     @Test
     void wrongGatewayAmountNeverDispatchesProviderAndForgedWebhookIsRejected() throws Exception {
-        String order = unique("order_");
-        stubCheckout(order, unique("pay_"), 19900, 19800);
+        stubCheckout(Long.toString(System.nanoTime()), 19900, 19800);
         stubQuote();
-        String user = registerAndLogin().path("accessToken").asString();
+        String user = fundedCustomer();
         var created = send("POST", "/api/v1/recharge/payments", user, """
                 {"operatorId":2,"number":"9876543210","amountMinor":19900}
                 """, unique("mismatch"));
         assertEquals(202, created.status(), created.body());
         String id = created.json().path("id").asString();
         await(() -> status(id).equals("PENDING_PAYMENT"));
-        gatewayEvent(order, "forged");
-        gatewayEvent(order, "valid");
+        gatewayEvent(id, "forged");
+        gatewayEvent(id, "valid");
         await(() -> "REVIEW".equals(db.queryForObject("SELECT stage FROM payment_work WHERE payment_id=?::uuid", String.class, id)));
         String route = "/api/v1/admin/reconciliation/" + id + "/replay-read";
         assertEquals(403, send("POST", route, provisionStaff("FINANCE"), null, null).status());
@@ -770,12 +765,35 @@ class MobilepayApplicationTests {
         assertEquals(0, db.queryForObject("SELECT count(*) FROM ledger_journal WHERE payment_id=?::uuid", Integer.class, id));
     }
 
-    private static String disputeJson(String dispute, String capture) {
+    @Test
+    void externalRefundPreventsFulfillment() throws Exception {
+        String capture = "34567890";
+        stubCheckout(capture, 19900, 19900);
+        stubQuote();
+        var user = fundedCustomer();
+        var created = send("POST", "/api/v1/recharge/payments", user, """
+                {"operatorId":2,"number":"9876543210","amountMinor":19900}
+                """, unique("external-refund"));
+        assertEquals(202, created.status(), created.body());
+        var id = created.json().path("id").asString();
+        gateway.stubFor(get(urlEqualTo("/pg/orders/" + id + "/refunds")).willReturn(okJson("""
+                [{"order_id":"%s","cf_payment_id":"%s","refund_amount":199,"refund_status":"SUCCESS"}]
+                """.formatted(id, capture))));
+        await(() -> status(id).equals("PENDING_PAYMENT"));
+        gatewayEvent(id, "valid");
+        gatewayEvent(id, "valid");
+        await(() -> "REVIEW".equals(db.queryForObject("SELECT stage FROM payment_work WHERE payment_id=?::uuid", String.class, id)));
+        provider.verify(0, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM ledger_journal WHERE payment_id=?::uuid", Integer.class, id));
+    }
+
+    private static String disputeJson(String dispute, String order, String capture) {
         return """
-                {"id":"%s","entity":"dispute","payment_id":"%s","amount":19900,"currency":"INR",
-                 "amount_deducted":0,"status":"open","phase":"chargeback","reason_code":"goods_not_received",
-                 "created_at":1767225600,"respond_by":1767312000,"evidence":{"summary":"private dispute evidence"}}
-                """.formatted(dispute, capture);
+                {"type":"DISPUTE_CREATED","data":{"dispute":{"dispute_id":"%s","dispute_amount":199,
+                "dispute_amount_currency":"INR","dispute_status":"DISPUTE_CREATED","dispute_type":"DISPUTE","reason_code":"1402",
+                "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},
+                "order_details":{"order_id":"%s","cf_payment_id":"%s"}}}
+                """.formatted(dispute, order, capture);
     }
 
     private static void stubQuote() {
@@ -822,9 +840,8 @@ class MobilepayApplicationTests {
                 "message", "Stay connected! This one's on me.",
                 "payload", Map.of("operatorId", 2, "operatorName", "Jio", "amountMinor", 19900, "planSummary", "1.5GB/day · 28 days")
         ));
-        String orderId = "order_" + unique("gift");
-        String chargeId = "pay_" + unique("gift");
-        stubCheckout(orderId, chargeId, 19900, 19900);
+        String chargeId = Long.toString(System.nanoTime());
+        stubCheckout(chargeId, 19900, 19900);
 
         var created = send("POST", "/api/v1/gifts", senderToken, giftReq, createKey);
         assertEquals(200, created.status(), created.body());
@@ -844,9 +861,9 @@ class MobilepayApplicationTests {
         var conflict = send("POST", "/api/v1/gifts", senderToken, giftReq.replace("Rahul", "Amit"), createKey);
         assertEquals(409, conflict.status());
 
-        // Wait for Razorpay order creation, then trigger capture webhook
+        // Wait for Cashfree order creation, then trigger capture webhook
         await(() -> "PENDING_PAYMENT".equals(status(paymentId)));
-        gatewayEvent(orderId, "valid");
+        gatewayEvent(paymentId, "valid");
 
         // Verify gift becomes READY_TO_CLAIM and payment stays FUNDED (Payonclick NOT submitted before claim!)
         await(() -> "READY_TO_CLAIM".equals(giftStatus(giftCode, senderToken)));
@@ -908,20 +925,16 @@ class MobilepayApplicationTests {
         assertEquals(204, send("POST", "/api/v1/notifications/read-all", senderToken, null, null).status());
         assertEquals(0L, fetch("/api/v1/notifications/feed", senderToken).json().path("unreadCount").asLong());
 
-        // 6. Test provider failure -> automatic Razorpay refund + gift_recharge_failed template
-        String failOrder = "order_" + unique("gfail");
-        String failCharge = "pay_" + unique("gfail");
-        String failRefund = "rfnd_" + unique("gfail");
-        stubCheckout(failOrder, failCharge, 19900, 19900);
+        // 6. Test provider failure -> automatic Cashfree refund + gift_recharge_failed template
+        String failCharge = Long.toString(System.nanoTime());
+        stubCheckout(failCharge, 19900, 19900);
         var failCreated = send("POST", "/api/v1/gifts", senderToken, giftReq, unique("gift-fail"));
         String failCode = failCreated.json().path("giftCode").asString();
         String failGiftId = failCreated.json().path("id").asString();
         String failPaymentId = failCreated.json().path("paymentId").asString();
-        gateway.stubFor(post(urlEqualTo("/v1/payments/" + failCharge + "/refund")).willReturn(okJson("""
-                {"id":"%s","entity":"refund","payment_id":"%s","amount":19900,"receipt":"%s","currency":"INR","status":"processed"}
-                """.formatted(failRefund, failCharge, failPaymentId))));
+        stubRefund(failPaymentId, failCharge);
         await(() -> "PENDING_PAYMENT".equals(status(failPaymentId)));
-        gatewayEvent(failOrder, "valid");
+        gatewayEvent(failPaymentId, "valid");
         await(() -> "READY_TO_CLAIM".equals(giftStatus(failCode, senderToken)));
 
         provider.stubFor(post(urlEqualTo("/ext/v1/recharge/recharge"))
@@ -934,19 +947,15 @@ class MobilepayApplicationTests {
                 Integer.class, failGiftId) == 1);
 
         // 7. Test unclaimed expiry sweeper -> automatic refund
-        String expOrder = "order_" + unique("gexp");
-        String expCharge = "pay_" + unique("gexp");
-        String expRefund = "rfnd_" + unique("gexp");
-        stubCheckout(expOrder, expCharge, 19900, 19900);
+        String expCharge = Long.toString(System.nanoTime());
+        stubCheckout(expCharge, 19900, 19900);
         var expCreated = send("POST", "/api/v1/gifts", senderToken, giftReq, unique("gift-exp"));
         String expCode = expCreated.json().path("giftCode").asString();
         String expGiftId = expCreated.json().path("id").asString();
         String expPaymentId = expCreated.json().path("paymentId").asString();
-        gateway.stubFor(post(urlEqualTo("/v1/payments/" + expCharge + "/refund")).willReturn(okJson("""
-                {"id":"%s","entity":"refund","payment_id":"%s","amount":19900,"receipt":"%s","currency":"INR","status":"processed"}
-                """.formatted(expRefund, expCharge, expPaymentId))));
+        stubRefund(expPaymentId, expCharge);
         await(() -> "PENDING_PAYMENT".equals(status(expPaymentId)));
-        gatewayEvent(expOrder, "valid");
+        gatewayEvent(expPaymentId, "valid");
         await(() -> "READY_TO_CLAIM".equals(giftStatus(expCode, senderToken)));
         db.update("UPDATE gift_order SET expires_at = now() - interval '1 minute' WHERE id = ?::uuid", expGiftId);
         app.getBean(com.worknai.mobilepay.modules.gifts.application.GiftLifecycleWorker.class).expireDueGifts();
@@ -954,19 +963,15 @@ class MobilepayApplicationTests {
         assertEquals(409, send("POST", "/api/v1/gifts/" + expCode + "/claim", recipientToken, null, unique("claim-exp")).status());
 
         // 8. Test sender cancel unclaimed gift -> automatic refund
-        String canOrder = "order_" + unique("gcan");
-        String canCharge = "pay_" + unique("gcan");
-        String canRefund = "rfnd_" + unique("gcan");
-        stubCheckout(canOrder, canCharge, 19900, 19900);
+        String canCharge = Long.toString(System.nanoTime());
+        stubCheckout(canCharge, 19900, 19900);
         var canCreated = send("POST", "/api/v1/gifts", senderToken, giftReq, unique("gift-can"));
         String canCode = canCreated.json().path("giftCode").asString();
         String canGiftId = canCreated.json().path("id").asString();
         String canPaymentId = canCreated.json().path("paymentId").asString();
-        gateway.stubFor(post(urlEqualTo("/v1/payments/" + canCharge + "/refund")).willReturn(okJson("""
-                {"id":"%s","entity":"refund","payment_id":"%s","amount":19900,"receipt":"%s","currency":"INR","status":"processed"}
-                """.formatted(canRefund, canCharge, canPaymentId))));
+        stubRefund(canPaymentId, canCharge);
         await(() -> "PENDING_PAYMENT".equals(status(canPaymentId)));
-        gatewayEvent(canOrder, "valid");
+        gatewayEvent(canPaymentId, "valid");
         await(() -> "READY_TO_CLAIM".equals(giftStatus(canCode, senderToken)));
         var cancelled = send("POST", "/api/v1/gifts/" + canGiftId + "/cancel", senderToken, null, null);
         assertEquals(200, cancelled.status(), cancelled.body());
@@ -1054,16 +1059,29 @@ class MobilepayApplicationTests {
         return verify.json();
     }
 
-    private static void stubCheckout(String order, String charge, int expectedAmount, int capturedAmount) {
-        gateway.stubFor(post(urlEqualTo("/v1/orders")).willReturn(okJson("""
-                {"id":"%s","entity":"order","amount":%d,"currency":"INR","receipt":"{{jsonPath request.body '$.receipt'}}"}
-                """.formatted(order, expectedAmount)).withTransformers("response-template")));
+    private static void stubCheckout(String charge, int expectedAmount, int capturedAmount) {
+        String order = """
+                {"order_id":"%s","order_amount":%s,"order_currency":"INR","payment_session_id":"test-session","order_status":"ACTIVE"}
+                """;
+        var amount = java.math.BigDecimal.valueOf(expectedAmount, 2);
+        gateway.stubFor(post(urlEqualTo("/pg/orders")).withHeader("x-client-id", equalTo("test-client"))
+                .withHeader("x-api-version", equalTo("2025-01-01")).willReturn(okJson(order.formatted("{{jsonPath request.body '$.order_id'}}", amount))
+                .withTransformers("response-template")));
+        gateway.stubFor(get(urlMatching("/pg/orders/[a-f0-9-]+")).willReturn(okJson(order.replace("ACTIVE", "PAID").formatted("{{request.pathSegments.[2]}}", amount)).withTransformers("response-template")));
+        gateway.stubFor(get(urlMatching("/pg/orders/[a-f0-9-]+/refunds")).willReturn(okJson("[]")));
         String captured = """
-                {"id":"%s","entity":"payment","order_id":"%s","amount":%d,"currency":"INR",
-                "status":"captured","captured":true,"amount_refunded":0}
-                """.formatted(charge, order, capturedAmount);
-        gateway.stubFor(get(urlEqualTo("/v1/orders/" + order + "/payments")).willReturn(okJson("{\"items\":[" + captured + "]}")));
-        gateway.stubFor(get(urlEqualTo("/v1/payments/" + charge)).willReturn(okJson(captured)));
+                {"cf_payment_id":"%s","order_id":"{{request.pathSegments.[2]}}","payment_amount":%s,"payment_currency":"INR",
+                "payment_status":"SUCCESS","is_captured":true}
+                """.formatted(charge, java.math.BigDecimal.valueOf(capturedAmount, 2));
+        gateway.stubFor(get(urlMatching("/pg/orders/[a-f0-9-]+/payments")).willReturn(okJson("[" + captured + "]").withTransformers("response-template")));
+        gateway.stubFor(get(urlMatching("/pg/orders/[a-f0-9-]+/payments/" + charge)).willReturn(okJson(captured).withTransformers("response-template")));
+    }
+
+    private static void stubRefund(String id, String capture) {
+        gateway.stubFor(post(urlEqualTo("/pg/orders/" + id + "/refunds")).withHeader("x-idempotency-key", matching("[a-f0-9-]{36}"))
+                .willReturn(okJson("""
+                        {"refund_id":"%s","cf_payment_id":"%s","order_id":"%s","refund_currency":"INR","refund_amount":199,"refund_status":"SUCCESS"}
+                        """.formatted(id, capture, id))));
     }
 
     private static String rechargeResult(String id, String ref, String status, boolean refunded) {
@@ -1075,14 +1093,17 @@ class MobilepayApplicationTests {
     }
 
     private static void gatewayEvent(String order, String type) {
-        String body = """
-                {"event":"payment.captured","payload":{"payment":{"entity":{"order_id":"%s"}}}}
-                """.formatted(order);
-        boolean valid = type.equals("valid");
-        var reply = submit("POST", "/webhooks/razorpay", body, Map.of(
-                "X-Razorpay-Event-Id", UUID.randomUUID().toString(),
-                "X-Razorpay-Signature", valid ? Crypto.hmac(GATEWAY_WEBHOOK, Crypto.utf8(body)) : "bad")).join();
-        assertEquals(valid ? 204 : 401, reply.status(), reply.body());
+        signedEvent("""
+                {"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":"%s"}}}
+                """.formatted(order), type.equals("valid"));
+    }
+
+    private static void signedEvent(String body, boolean valid) {
+        String timestamp = Long.toString(System.currentTimeMillis());
+        String signature = Base64.getEncoder().encodeToString(java.util.HexFormat.of().parseHex(Crypto.hmac(GATEWAY_WEBHOOK, Crypto.utf8(timestamp + body))));
+        var reply = submit("POST", "/webhooks/cashfree", body, Map.of(
+                "x-webhook-timestamp", timestamp, "x-webhook-signature", valid ? signature : "bad")).join();
+        assertEquals(valid ? 200 : 401, reply.status(), reply.body());
     }
 
     private static String provisionStaff(String role) throws Exception {
@@ -1111,6 +1132,15 @@ class MobilepayApplicationTests {
                 JSON.writeValueAsString(Map.of("email", email, "password", password, "deviceName", "Test phone")), null);
         assertEquals(200, reply.status(), reply.body());
         return reply.json();
+    }
+
+    private static String fundedCustomer() throws Exception {
+        var user = registerAndLogin();
+        String token = user.path("accessToken").asString();
+        String id = fetch("/api/v1/me", token).json().path("id").asString();
+        db.update("UPDATE customer_account SET phone = ? WHERE id=?::uuid",
+                "+919" + String.format("%09d", Math.floorMod(System.nanoTime(), 1000000000L)), id);
+        return token;
     }
 
     private static Reply fetch(String path, String token) throws Exception {

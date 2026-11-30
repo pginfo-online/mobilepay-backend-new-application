@@ -132,6 +132,10 @@ public class PaymentWorker {
     }
 
     private PaymentDecision process(Claim claim, Payment payment) {
+        if (payment.orderId() != null && !payment.id().toString().equals(payment.orderId())
+                && (claim.stage() == CHECK_CAPTURE || claim.stage() == CHECK_REFUND)) {
+            return PaymentDecision.issue(REVIEW, 0, NONE, "PREVIOUS_GATEWAY_RECONCILIATION_REQUIRED");
+        }
         return switch (claim.stage()) {
             case CREATE_ORDER -> createOrder(claim, payment);
             case LOOKUP_ORDER -> lookupOrder(claim, payment);
@@ -164,18 +168,11 @@ public class PaymentWorker {
         if (!progress.checkpoint(claim, LOOKUP_ORDER, 20)) {
             return null;
         }
-        return ready(payment, gateway.createOrder(payment.id(), payment.amountMinor()));
+        return ready(payment, gateway.createOrder(payment));
     }
 
     private PaymentDecision lookupOrder(Claim claim, Payment payment) {
-        JsonNode orders = gateway.ordersByReceipt(payment.id()).path("items");
-        if (!orders.isArray() || orders.size() > 1) {
-            return PaymentDecision.issue(REVIEW, 0, NONE, "ORDER_REFERENCE_MISMATCH");
-        }
-        if (orders.size() == 1) {
-            return ready(payment, orders.get(0));
-        }
-        return bounded(claim, LOOKUP_ORDER, NONE, "ORDER_OUTCOME_UNKNOWN", 12);
+        return ready(payment, gateway.order(payment.id()));
     }
 
     private PaymentDecision ready(Payment payment, JsonNode order) {
@@ -183,30 +180,41 @@ public class PaymentWorker {
     }
 
     private PaymentDecision checkCapture(Payment payment) {
-        JsonNode items = gateway.paymentsForOrder(payment.orderId()).path("items");
+        JsonNode items = gateway.paymentsForOrder(payment.orderId());
         if (!items.isArray()) {
             throw ProviderHttp.invalidResponse();
         }
         var captures = new ArrayList<String>();
         for (JsonNode candidate : items) {
-            String status = candidate.path("status").asString("");
-            if ("refunded".equals(status)) {
-                return PaymentDecision.issue(REVIEW, 0, NONE, "UNEXPECTED_GATEWAY_REFUND");
-            }
-            if ("captured".equals(status)) {
+            String status = candidate.path("payment_status").asString("");
+            if ("SUCCESS".equals(status)) {
                 if (!PaymentVerification.captured(candidate, payment)) {
                     return PaymentDecision.issue(REVIEW, 0, NONE, "CAPTURE_MISMATCH");
                 }
-                captures.add(candidate.path("id").asString());
+                captures.add(candidate.path("cf_payment_id").asString());
             }
         }
         if (captures.size() > 1) {
             return PaymentDecision.issue(REVIEW, 0, NONE, "DUPLICATE_CAPTURE");
         }
         if (captures.size() == 1) {
-            JsonNode verified = gateway.payment(captures.getFirst());
-            if (!PaymentVerification.captured(verified, payment) || !captures.getFirst().equals(verified.path("id").asString())) {
+            JsonNode verified = gateway.payment(payment.orderId(), captures.getFirst());
+            if (!PaymentVerification.captured(verified, payment) || !captures.getFirst().equals(verified.path("cf_payment_id").asString())) {
                 return PaymentDecision.issue(REVIEW, 0, NONE, "CAPTURE_MISMATCH");
+            }
+            JsonNode order = gateway.order(payment.id());
+            PaymentVerification.order(order, payment);
+            if (!"PAID".equals(order.path("order_status").asString())) {
+                throw ProviderHttp.invalidResponse();
+            }
+            JsonNode refunds = gateway.refundsForOrder(payment.orderId());
+            if (!refunds.isArray()) throw ProviderHttp.invalidResponse();
+            for (JsonNode refund : refunds) {
+                if (!payment.orderId().equals(refund.path("order_id").asString())) throw ProviderHttp.invalidResponse();
+                String status = refund.path("refund_status").asString("");
+                if (!"CANCELLED".equals(status) && !"FAILED".equals(status)) {
+                    return PaymentDecision.issue(REVIEW, 0, NONE, "UNEXPECTED_GATEWAY_REFUND");
+                }
             }
             return PaymentDecision.change(payment.kind().isGift() ? DONE : SEND_PROVIDER, 0, CAPTURED, captures.getFirst());
         }

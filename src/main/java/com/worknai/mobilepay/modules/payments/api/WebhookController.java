@@ -57,25 +57,30 @@ class WebhookController {
         }
     }
 
-    @PostMapping(path = "/razorpay", consumes = MediaType.APPLICATION_JSON_VALUE)
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    void razorpay(@RequestHeader(value = "X-Razorpay-Signature", required = false) String signature,
-                  @RequestHeader("X-Razorpay-Event-Id") String delivery, @RequestBody byte[] body) {
-        verify(properties.razorpay().webhookSecret(), "", signature, body);
+    @PostMapping(path = "/cashfree", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @ResponseStatus(HttpStatus.OK)
+    void cashfree(@RequestHeader("x-webhook-signature") String signature,
+                  @RequestHeader("x-webhook-timestamp") String timestamp, @RequestBody byte[] body) {
+        String secret = properties.cashfree().keySecret();
+        if (!properties.moneyEnabled() || secret.isBlank() || !timestamp.matches("[0-9]{1,16}")) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_WEBHOOK_SIGNATURE");
+        }
+        byte[] prefix = Crypto.utf8(timestamp);
+        byte[] signed = java.util.Arrays.copyOf(prefix, prefix.length + body.length);
+        System.arraycopy(body, 0, signed, prefix.length, body.length);
+        String expected = java.util.Base64.getEncoder().encodeToString(Crypto.hmacBytes(secret, signed));
+        if (!Crypto.equalsSecret(expected, signature)) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_WEBHOOK_SIGNATURE");
+        }
         JsonNode payload = decode(body);
-        String event = payload.path("event").asString("");
-        if (delivery.length() > 128) {
-            throw ApiException.invalid("INVALID_WEBHOOK_ENVELOPE");
-        }
-        if (!"payment.captured".equals(event) && !"order.paid".equals(event)) {
-            return;
-        }
-        String order = payload.path("payload").path("payment").path("entity").path("order_id").asString("");
-        if (!order.matches("order_[A-Za-z0-9]{1,70}") && "order.paid".equals(event)) {
-            order = payload.path("payload").path("order").path("entity").path("id").asString("");
-        }
-        if (order.matches("order_[A-Za-z0-9]{1,70}")) {
-            signals.captureWebhook(Crypto.sha256(body), order);
+        String type = payload.path("type").asString("");
+        if (Set.of("DISPUTE_CREATED", "DISPUTE_UPDATED", "DISPUTE_CLOSED").contains(type)) {
+            signals.dispute(payload.path("data"));
+        } else if ("PAYMENT_SUCCESS_WEBHOOK".equals(type)) {
+            String orderId = payload.path("data").path("order").path("order_id").asString("");
+            if (orderId.matches("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+                signals.captureWebhook(Crypto.sha256(body), orderId);
+            }
         }
     }
 

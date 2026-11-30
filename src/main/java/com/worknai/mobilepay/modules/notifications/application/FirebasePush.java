@@ -23,12 +23,10 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
-import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 @Configuration
 @ConditionalOnExpression("${mobilepay.firebase.enabled:false} and ${mobilepay.worker.enabled:true}")
@@ -92,15 +90,6 @@ class FirebasePush {
             }
         }
         return GoogleCredentials.getApplicationDefault();
-    }
-
-    @Bean
-    ThreadPoolTaskScheduler notificationScheduler() {
-        var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setThreadNamePrefix("mobilepay-push-");
-        scheduler.setWaitForTasksToCompleteOnShutdown(true);
-        scheduler.setAwaitTerminationSeconds(25);
-        return scheduler;
     }
 
     @Scheduled(fixedDelay = 5000, scheduler = "notificationScheduler")

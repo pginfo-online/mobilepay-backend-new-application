@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties("mobilepay")
 public record MobilePayProperties(String dataKey, boolean moneyEnabled, boolean newOrdersEnabled, boolean requireVerifiedEmail, String mailFrom, Payonclick payonclick,
-                                  Razorpay razorpay, Worker worker, boolean rabbitEnabled, Cloudinary cloudinary, Risk risk,
+                                  Cashfree cashfree, Worker worker, boolean rabbitEnabled, Cloudinary cloudinary, Risk risk,
                                   Cors cors) {
     public MobilePayProperties {
         cors = cors == null ? new Cors(List.of()) : cors;
@@ -19,7 +19,19 @@ public record MobilePayProperties(String dataKey, boolean moneyEnabled, boolean 
         }
     }
 
-    public record Razorpay(URI url, String keyId, String keySecret, String webhookSecret) {}
+    public record Cashfree(String environment, String keyId, String keySecret, URI sandboxLoopback) {
+        public URI url() {
+            return switch (environment) {
+                case "production" -> URI.create("https://api.cashfree.com");
+                case "sandbox" -> {
+                    if (sandboxLoopback == null) yield URI.create("https://sandbox.cashfree.com");
+                    if (!"127.0.0.1".equals(sandboxLoopback.getHost())) throw new IllegalStateException("Invalid sandbox loopback");
+                    yield sandboxLoopback;
+                }
+                default -> throw new IllegalStateException("Invalid CASHFREE_ENVIRONMENT");
+            };
+        }
+    }
 
     public record Cloudinary(String name, String key, String secret) {
         public boolean configured() {

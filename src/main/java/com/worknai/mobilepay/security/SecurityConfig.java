@@ -108,7 +108,7 @@ class SecurityConfig {
                             .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login",
                                     "/api/v1/auth/otp/request", "/api/v1/auth/otp/verify",
                                     "/api/v1/auth/refresh", "/api/v1/auth/recovery", "/api/v1/auth/recovery/reset",
-                                    "/webhooks/payonclick", "/webhooks/razorpay").permitAll()
+                                    "/webhooks/payonclick", "/webhooks/cashfree").permitAll()
                             .requestMatchers(HttpMethod.GET, "/api/v1/admin/me").hasAuthority("STAFF")
                             .requestMatchers(HttpMethod.GET, "/api/v1/admin/staff").hasAuthority(staffRole(Role.SECURITY_ADMIN))
                             .requestMatchers(HttpMethod.POST, "/api/v1/admin/staff").hasAuthority(staffRole(Role.SECURITY_ADMIN))
