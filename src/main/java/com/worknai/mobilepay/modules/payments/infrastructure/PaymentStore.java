@@ -7,9 +7,14 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -35,6 +40,13 @@ public class PaymentStore {
 
     public Optional<Payment> byOrder(String orderId) {
         return query("SELECT * FROM payment WHERE order_id = ?", orderId);
+    }
+
+    public Map<UUID, Payment> byIds(Collection<UUID> ids) {
+        if (ids.isEmpty()) return Map.of();
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        return jdbc.query("SELECT * FROM payment WHERE id IN (" + placeholders + ")", this::map, ids.toArray())
+                .stream().collect(Collectors.toMap(Payment::id, Function.identity()));
     }
 
     public List<Payment> history(UUID owner, Instant before, UUID beforeId, int limit) {

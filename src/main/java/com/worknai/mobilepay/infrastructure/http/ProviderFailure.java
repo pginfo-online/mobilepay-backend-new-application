@@ -17,6 +17,10 @@ public class ProviderFailure extends RuntimeException {
         return unsent;
     }
 
+    public boolean notFound() {
+        return status == 404;
+    }
+
     public boolean transientFailure() {
         return status == 0 || status == 408 || status == 429 || status >= 500;
     }

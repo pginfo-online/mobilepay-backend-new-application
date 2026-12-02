@@ -34,7 +34,7 @@ public class PayonclickClient implements FulfillmentProvider {
             "PAYMENT_IN_PROGRESS", "BILLER_BUSY", "RATE_LIMITED", "SERVICE_DISABLED");
     private static final Set<String> NO_DEBIT = Set.of(
             "INVALID_NUMBER", "INVALID_AMOUNT", "INSUFFICIENT_BALANCE", "INVALID_TPIN", "OPERATOR_UNAVAILABLE",
-            "INVALID_BILL_TOKEN", "BILL_TOKEN_EXPIRED", "OPERATOR_NOT_FOUND");
+            "BILL_TOKEN_EXPIRED", "OPERATOR_NOT_FOUND");
 
     private final MobilePayProperties.Payonclick config;
     private final Clock clock;
@@ -82,23 +82,28 @@ public class PayonclickClient implements FulfillmentProvider {
         JsonNode quote = request(statusReads, HttpMethod.GET, RECHARGE + "/quote",
                 Map.of("operator_id", operator, "amount", amountMinor / 100), null, false);
         if (!quote.path("operator_id").isIntegralNumber() || !quote.path("sufficient").isBoolean()
-                || !quote.path("service").isString()) {
+                || !kind.name().equals(quote.path("service").asString()) || quote.path("operator_id").asInt() != operator
+                || !quote.path("amount").isNumber() || Inputs.rupees(amountMinor).compareTo(quote.path("amount").decimalValue()) != 0) {
             throw ProviderHttp.invalidResponse();
         }
-        return kind.name().equals(quote.path("service").asString()) && quote.path("operator_id").asInt() == operator
-                && quote.path("sufficient").asBoolean();
+        return quote.path("sufficient").asBoolean();
     }
 
     @Override
     public JsonNode submit(ServiceKind kind, long amountMinor, String clientReference, JsonNode target) {
-        if (kind.isBill()) {
-            return request(writes, HttpMethod.POST, BBPS + "/bill/pay", Map.of(), Map.of(
-                    "bill_token", target.path("token").asString(), "amount", Inputs.rupees(amountMinor),
-                    "tpin", config.tpin(), "client_reference", clientReference), false);
+        try {
+            if (kind.isBill()) {
+                return request(writes, HttpMethod.POST, BBPS + "/bill/pay", Map.of(), Map.of(
+                        "bill_token", target.path("token").asString(), "amount", Inputs.rupees(amountMinor),
+                        "tpin", config.tpin(), "client_reference", clientReference), false);
+            }
+            return request(writes, HttpMethod.POST, RECHARGE + "/recharge", Map.of(), Map.of(
+                    "operator_id", target.path("operator").asInt(), "number", target.path("number").asString(),
+                    "amount", amountMinor / 100, "tpin", config.tpin(), "client_reference", clientReference), false);
+        } catch (ProviderFailure failure) {
+            if (confirmedNoDebit(failure)) throw new FulfillmentProvider.NotDebited(failure.getMessage());
+            throw failure;
         }
-        return request(writes, HttpMethod.POST, RECHARGE + "/recharge", Map.of(), Map.of(
-                "operator_id", target.path("operator").asInt(), "number", target.path("number").asString(),
-                "amount", amountMinor / 100, "tpin", config.tpin(), "client_reference", clientReference), false);
     }
 
     @Override
@@ -148,20 +153,14 @@ public class PayonclickClient implements FulfillmentProvider {
         headers.set("X-Timestamp", timestamp);
         headers.set("X-Nonce", nonce);
         headers.set("X-Signature", sign(config.signingSecret(), method.name(), uri.getRawPath(),
-                query, timestamp, nonce, body));
-        try {
-            return channel.call(method, uri, headers, body, this::envelope);
-        } catch (ProviderFailure failure) {
-            if (method == HttpMethod.POST && !catalogue && confirmedNoDebit(failure)) {
-                throw new FulfillmentProvider.NotDebited(failure.getMessage());
-            }
-            throw failure;
-        }
+                uri.getRawQuery() == null ? "" : uri.getRawQuery(), timestamp, nonce, body));
+        return channel.call(method, uri, headers, body, this::envelope);
     }
 
     private JsonNode envelope(ProviderHttp.Reply reply) {
         JsonNode response = reply.json();
-        if (reply.status() >= 200 && reply.status() < 300 && response.path("success").asBoolean(false)
+        if (reply.status() >= 200 && reply.status() < 300 && response.path("success").isBoolean()
+                && response.path("success").asBoolean(false)
                 && !response.path("data").isMissingNode() && !response.path("data").isNull()) {
             return response.path("data");
         }

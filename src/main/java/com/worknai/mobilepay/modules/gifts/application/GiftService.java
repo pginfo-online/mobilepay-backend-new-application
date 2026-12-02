@@ -1,6 +1,7 @@
 package com.worknai.mobilepay.modules.gifts.application;
 
 import com.worknai.mobilepay.common.ApiException;
+import com.worknai.mobilepay.common.Crypto;
 import com.worknai.mobilepay.common.Inputs;
 import com.worknai.mobilepay.config.GiftProperties;
 import com.worknai.mobilepay.config.PayloadEncryption;
@@ -32,14 +33,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.springframework.dao.DuplicateKeyException;
+import java.util.stream.Stream;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
 
 @Service
 public class GiftService implements GiftFulfillmentBridge {
@@ -61,12 +64,13 @@ public class GiftService implements GiftFulfillmentBridge {
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
     private final Clock clock;
+    private final TransactionTemplate transactions;
 
     public GiftService(GiftStore store, GiftCategoryRegistry registry, PaymentOrders orders,
                        PaymentStore paymentStore, PaymentProgress paymentProgress, Profiles profiles,
                        PayloadEncryption encryption, MetaWhatsAppClient whatsapp, AuditLog audit,
                        RateLimits limits, GiftProperties properties, JdbcTemplate jdbc,
-                       ObjectMapper mapper, Clock clock) {
+                       ObjectMapper mapper, Clock clock, TransactionTemplate transactions) {
         this.store = store;
         this.registry = registry;
         this.orders = orders;
@@ -81,19 +85,18 @@ public class GiftService implements GiftFulfillmentBridge {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.clock = clock;
+        this.transactions = transactions;
     }
 
     public List<com.worknai.mobilepay.modules.gifts.domain.GiftCategoryMeta> categories() {
         return registry.listAll();
     }
 
-    @Transactional
     public GiftView create(UUID senderId, String idempotencyKey, CreateRequest request) {
         if (!properties.enabled()) {
             throw ApiException.unavailable("GIFT_ME_UNAVAILABLE");
         }
         orders.requireEnabled();
-        limits.count("gift-create", senderId.toString(), 20, 3_600_000);
 
         String category = request.category().strip().toUpperCase(Locale.ROOT);
         GiftCategoryHandler handler = registry.requireActive(category);
@@ -108,75 +111,80 @@ public class GiftService implements GiftFulfillmentBridge {
         }
         enrichedPayload.put("number", Inputs.localIndianPhone(recipientPhone));
 
-        String hash = orders.requestHash(ServiceKind.GIFT, 0L, Map.of(
+        Map<String, Object> requestFields = Map.of(
                 "category", category,
                 "recipientPhone", recipientPhone,
                 "recipientName", recipientName,
                 "occasion", occasion == null ? "" : occasion,
                 "message", personalMessage == null ? "" : personalMessage,
                 "payload", enrichedPayload
-        ));
+        );
+        var stableFields = new java.util.TreeMap<>(requestFields);
+        stableFields.put("payload", mapper.convertValue(enrichedPayload, MAP_TYPE));
+        String hash = Crypto.sha256(mapper.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                .writeValueAsBytes(new Object[]{ServiceKind.GIFT.name(), 0L, stableFields}));
 
-        Optional<Payment> replayed = orders.replay(senderId, idempotencyKey, hash);
+        Optional<Payment> replayed = paymentStore.byKey(senderId, idempotencyKey);
         if (replayed.isPresent()) {
+            if (!Crypto.equalsSecret(replayed.get().requestHash(), hash)
+                    && !Crypto.equalsSecret(replayed.get().requestHash(), orders.requestHash(ServiceKind.GIFT, 0L, requestFields))) {
+                throw ApiException.conflict("IDEMPOTENCY_KEY_REUSED");
+            }
             GiftOrder existingGift = store.byPaymentId(replayed.get().id()).orElseThrow(ApiException::missing);
             return toView(existingGift, replayed.get(), senderId, customerPhone(senderId));
         }
 
+        limits.count("gift-create", senderId.toString(), 20, 3_600_000);
         GiftCategoryHandler.ValidatedGift validated = handler.validateAndBuild(enrichedPayload);
-        Payment payment = orders.create(
-                senderId, ServiceKind.GIFT, idempotencyKey, hash,
-                validated.amountMinor(), validated.paymentTarget(), null, null
-        );
+        return transactions.execute(transaction -> {
+            Payment payment = orders.create(
+                    senderId, ServiceKind.GIFT, idempotencyKey, hash,
+                    validated.amountMinor(), validated.paymentTarget(), null, null
+            );
 
-        Optional<GiftOrder> alreadyCreated = store.byPaymentId(payment.id());
-        if (alreadyCreated.isPresent()) {
-            return toView(alreadyCreated.get(), payment, senderId, customerPhone(senderId));
-        }
+            Optional<GiftOrder> alreadyCreated = store.byPaymentId(payment.id());
+            if (alreadyCreated.isPresent()) {
+                return toView(alreadyCreated.get(), payment, senderId, customerPhone(senderId));
+            }
 
-        CustomerProfile sender = profiles.findById(senderId).orElseThrow(ApiException::missing);
-        String senderName = sender.displayName() == null || sender.displayName().isBlank()
-                || "MobilePay customer".equalsIgnoreCase(sender.displayName().strip())
-                ? "A MobilePay friend"
-                : sender.displayName().strip();
+            CustomerProfile sender = profiles.findById(senderId).orElseThrow(ApiException::missing);
+            String senderName = sender.displayName() == null || sender.displayName().isBlank()
+                    || "MobilePay customer".equalsIgnoreCase(sender.displayName().strip())
+                    ? "A MobilePay friend"
+                    : sender.displayName().strip();
 
-        UUID giftId = UUID.randomUUID();
-        byte[] encryptedMsg = personalMessage == null
-                ? null
-                : encryption.encrypt("gift:" + giftId + ":msg", personalMessage.getBytes(StandardCharsets.UTF_8));
-        byte[] encryptedDetails = encryption.encrypt("gift:" + giftId + ":details",
-                mapper.writeValueAsBytes(validated.encryptedDetails()));
-        String summaryJson = mapper.writeValueAsString(validated.publicSummary());
-        Instant initialExpiry = clock.instant().plus(Duration.ofHours(properties.claimTtlHours()));
+            UUID giftId = UUID.randomUUID();
+            byte[] encryptedMsg = personalMessage == null
+                    ? null
+                    : encryption.encrypt("gift:" + giftId + ":msg", personalMessage.getBytes(StandardCharsets.UTF_8));
+            byte[] encryptedDetails = encryption.encrypt("gift:" + giftId + ":details",
+                    mapper.writeValueAsBytes(validated.encryptedDetails()));
+            String summaryJson = mapper.writeValueAsString(validated.publicSummary());
+            Instant initialExpiry = clock.instant().plus(Duration.ofHours(properties.claimTtlHours()));
 
-        String giftCode = insertWithUniqueCode(
-                giftId, category, senderId, senderName, recipientPhone, recipientName,
-                occasion, encryptedMsg, encryptedDetails, summaryJson,
-                validated.amountMinor(), payment.id(), initialExpiry
-        );
+            insertWithUniqueCode(
+                    giftId, category, senderId, senderName, recipientPhone, recipientName,
+                    occasion, encryptedMsg, encryptedDetails, summaryJson,
+                    validated.amountMinor(), payment.id(), initialExpiry
+            );
 
-        store.recordEvent(giftId, senderId, "GIFT_CREATED", "Payment initiated for " + category);
-        audit.record(senderId, giftId, "GIFT_CREATED");
+            store.recordEvent(giftId, senderId, "GIFT_CREATED", "Payment initiated for " + category);
+            audit.record(senderId, giftId, "GIFT_CREATED");
 
-        GiftOrder created = store.byId(giftId).orElseThrow();
-        return toView(created, payment, senderId, sender.phone());
+            GiftOrder created = store.byId(giftId).orElseThrow();
+            return toView(created, payment, senderId, sender.phone());
+        });
     }
 
-    private String insertWithUniqueCode(UUID giftId, String category, UUID senderId, String senderName,
+    private void insertWithUniqueCode(UUID giftId, String category, UUID senderId, String senderName,
                                         String recipientPhone, String recipientName, String occasion,
                                         byte[] encryptedMsg, byte[] encryptedDetails, String summaryJson,
                                         long amountMinor, UUID paymentId, Instant expiresAt) {
         for (int attempt = 0; attempt < 5; attempt++) {
             String code = generateGiftCode();
-            try {
-                if (store.insert(giftId, code, category, senderId, senderName, recipientPhone, recipientName,
-                        occasion, encryptedMsg, encryptedDetails, summaryJson, amountMinor, paymentId, expiresAt)) {
-                    return code;
-                }
-            } catch (DuplicateKeyException collision) {
-                if (attempt == 4) {
-                    throw collision;
-                }
+            if (store.insert(giftId, code, category, senderId, senderName, recipientPhone, recipientName,
+                    occasion, encryptedMsg, encryptedDetails, summaryJson, amountMinor, paymentId, expiresAt)) {
+                return;
             }
         }
         throw new IllegalStateException("Could not generate unique gift code");
@@ -185,17 +193,18 @@ public class GiftService implements GiftFulfillmentBridge {
     public GiftView get(UUID viewerId, String idOrCode) {
         String viewerPhone = customerPhone(viewerId);
         GiftOrder gift = findByIdOrCode(idOrCode).orElseThrow(ApiException::missing);
-        if (!canView(gift, viewerId, viewerPhone)) {
+        Payment payment = paymentStore.byId(gift.paymentId()).orElseThrow(ApiException::missing);
+        if (!canView(gift, payment, viewerId, viewerPhone)) {
             throw ApiException.missing();
         }
-        Payment payment = paymentStore.byId(gift.paymentId()).orElseThrow(ApiException::missing);
         return toView(gift, payment, viewerId, viewerPhone);
     }
 
     public PublicGiftView publicPreview(String code) {
         String normalized = normalizeCode(code);
         GiftOrder gift = store.byCode(normalized).orElseThrow(ApiException::missing);
-        if (gift.status() == GiftStatus.PAYMENT_PENDING) {
+        if (gift.status() == GiftStatus.PAYMENT_PENDING || paymentStore.byId(gift.paymentId())
+                .filter(payment -> payment.captureId() != null).isEmpty()) {
             throw ApiException.missing();
         }
         var meta = registry.metadata(gift.category());
@@ -203,15 +212,15 @@ public class GiftService implements GiftFulfillmentBridge {
                 gift.giftCode(),
                 gift.category(),
                 meta.displayName(),
-                gift.senderName(),
-                gift.recipientName(),
+                "A MobilePay friend",
+                "Gift recipient",
                 Inputs.maskIndianPhone(gift.recipientPhone()),
-                gift.occasion(),
-                decryptMessage(gift),
+                null,
+                null,
                 gift.amountMinor(),
                 "INR",
                 gift.status(),
-                parseSummary(gift.summaryJson()),
+                Map.of(),
                 gift.expiresAt(),
                 gift.createdAt()
         );
@@ -222,10 +231,9 @@ public class GiftService implements GiftFulfillmentBridge {
         var items = store.sentBy(ownerId, after.createdAt(), after.id(), limit + 1);
         String next = items.size() > limit ? Cursor.encode(items.get(limit - 1)) : null;
         String phone = customerPhone(ownerId);
-        var views = items.stream().limit(limit).map(g -> {
-            Payment p = paymentStore.byId(g.paymentId()).orElseThrow();
-            return toView(g, p, ownerId, phone);
-        }).toList();
+        var page = items.stream().limit(limit).toList();
+        var payments = paymentStore.byIds(page.stream().map(GiftOrder::paymentId).toList());
+        var views = page.stream().map(g -> toView(g, payments.get(g.paymentId()), ownerId, phone)).toList();
         return new GiftPage(views, next);
     }
 
@@ -234,14 +242,11 @@ public class GiftService implements GiftFulfillmentBridge {
         Cursor after = Cursor.decode(cursor);
         var items = store.receivedBy(ownerId, phone, after.createdAt(), after.id(), limit + 1);
         String next = items.size() > limit ? Cursor.encode(items.get(limit - 1)) : null;
-        var views = items.stream().limit(limit).map(g -> {
-            Payment p = paymentStore.byId(g.paymentId()).orElseThrow();
-            return toView(g, p, ownerId, phone);
-        }).toList();
-        var pending = store.claimableForPhone(phone).stream().map(g -> {
-            Payment p = paymentStore.byId(g.paymentId()).orElseThrow();
-            return toView(g, p, ownerId, phone);
-        }).toList();
+        var page = items.stream().limit(limit).toList();
+        var claimable = cursor == null ? store.claimableForPhone(phone) : List.<GiftOrder>of();
+        var payments = paymentStore.byIds(Stream.concat(page.stream(), claimable.stream()).map(GiftOrder::paymentId).distinct().toList());
+        var views = page.stream().map(g -> toView(g, payments.get(g.paymentId()), ownerId, phone)).toList();
+        var pending = claimable.stream().map(g -> toView(g, payments.get(g.paymentId()), ownerId, phone)).toList();
         return new ReceivedPage(views, pending, next);
     }
 
@@ -275,6 +280,9 @@ public class GiftService implements GiftFulfillmentBridge {
             if (gift.status() == GiftStatus.CANCELLED) {
                 throw ApiException.conflict("GIFT_CANCELLED");
             }
+            if (gift.status() == GiftStatus.PAYMENT_PENDING) {
+                throw ApiException.conflict("GIFT_NOT_FUNDED");
+            }
             throw ApiException.conflict("GIFT_ALREADY_CLAIMED");
         }
 
@@ -306,7 +314,10 @@ public class GiftService implements GiftFulfillmentBridge {
         if (!gift.senderId().equals(senderId)) {
             throw ApiException.missing();
         }
-        if (gift.status() != GiftStatus.READY_TO_CLAIM) {
+        if (gift.status() == GiftStatus.CANCELLED || "CANCELLED_BY_SENDER".equals(gift.lastError())) {
+            return toView(gift, paymentStore.byId(gift.paymentId()).orElseThrow(), senderId, customerPhone(senderId));
+        }
+        if (gift.status() != GiftStatus.READY_TO_CLAIM || !gift.expiresAt().isAfter(clock.instant())) {
             throw ApiException.conflict("GIFT_CANNOT_BE_CANCELLED");
         }
         store.updateStatus(gift.id(), GiftStatus.CANCELLED, "CANCELLED_BY_SENDER");
@@ -339,8 +350,10 @@ public class GiftService implements GiftFulfillmentBridge {
     }
 
     @Transactional
-    public void expireGift(GiftOrder lockedGift) {
-        if (lockedGift.status() != GiftStatus.READY_TO_CLAIM) {
+    public void expireGift(UUID giftId) {
+        GiftOrder lockedGift = store.byIdForSweep(giftId).orElse(null);
+        if (lockedGift == null || lockedGift.status() != GiftStatus.READY_TO_CLAIM
+                || lockedGift.expiresAt().isAfter(clock.instant())) {
             return;
         }
         store.updateStatus(lockedGift.id(), GiftStatus.EXPIRED, "CLAIM_WINDOW_EXPIRED");
@@ -354,8 +367,10 @@ public class GiftService implements GiftFulfillmentBridge {
     }
 
     @Transactional
-    public void sendScheduledReminder(GiftOrder lockedGift) {
-        if (lockedGift.status() != GiftStatus.READY_TO_CLAIM || lockedGift.reminderSentAt() != null) {
+    public void sendScheduledReminder(UUID giftId) {
+        GiftOrder lockedGift = store.byIdForSweep(giftId).orElse(null);
+        if (lockedGift == null || lockedGift.status() != GiftStatus.READY_TO_CLAIM
+                || lockedGift.reminderSentAt() != null || !lockedGift.expiresAt().isAfter(clock.instant().plus(Duration.ofHours(2)))) {
             return;
         }
         store.markReminderSent(lockedGift.id());
@@ -457,12 +472,12 @@ public class GiftService implements GiftFulfillmentBridge {
         }
     }
 
-    private boolean canView(GiftOrder gift, UUID viewerId, String viewerPhone) {
+    private boolean canView(GiftOrder gift, Payment payment, UUID viewerId, String viewerPhone) {
         if (gift.senderId().equals(viewerId) || viewerId.equals(gift.claimedBy())) {
             return true;
         }
         return viewerPhone != null && viewerPhone.equals(gift.recipientPhone())
-                && gift.status() != GiftStatus.PAYMENT_PENDING;
+                && gift.status() != GiftStatus.PAYMENT_PENDING && payment.captureId() != null;
     }
 
     private GiftView toView(GiftOrder gift, Payment payment, UUID viewerId, String viewerPhone) {
@@ -473,9 +488,10 @@ public class GiftService implements GiftFulfillmentBridge {
         boolean canClaim = gift.status() == GiftStatus.READY_TO_CLAIM
                 && gift.expiresAt().isAfter(clock.instant())
                 && phoneMatches;
-        boolean canCancel = isSender && gift.status() == GiftStatus.READY_TO_CLAIM;
-        boolean canRemind = isSender && gift.status() == GiftStatus.READY_TO_CLAIM
+        boolean canCancel = isSender && gift.status() == GiftStatus.READY_TO_CLAIM
                 && gift.expiresAt().isAfter(clock.instant());
+        boolean canRemind = canCancel && (gift.reminderSentAt() == null
+                || gift.reminderSentAt().plus(Duration.ofHours(1)).isBefore(clock.instant()));
 
         String checkoutOrderId = isSender && payment.status() == PaymentStatus.PENDING_PAYMENT
                 && payment.checkoutExpiresAt().isAfter(clock.instant())
@@ -537,9 +553,9 @@ public class GiftService implements GiftFulfillmentBridge {
     }
 
     private static String generateGiftCode() {
-        var sb = new StringBuilder(12);
+        var sb = new StringBuilder(16);
         sb.append("GFT-");
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 12; i++) {
             sb.append(CODE_ALPHABET.charAt(RANDOM.nextInt(CODE_ALPHABET.length())));
         }
         return sb.toString();

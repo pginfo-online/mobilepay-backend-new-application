@@ -71,6 +71,8 @@ class MobilepayApplicationTests {
     private static final String LOCAL_OPERATIONS_EMAIL = "ops-local@example.test";
     private static final String LOCAL_STAFF_PASSWORD = Crypto.token();
     private static Path staffSeed;
+    private static Path firebaseFixture;
+    private static final String SMS_APP_HASH = "AbCdEfGhIjK";
 
     @BeforeAll
     static void start() throws Exception {
@@ -103,6 +105,14 @@ class MobilepayApplicationTests {
         gateway.start();
         staffIssuer = gateway.baseUrl() + "/workforce";
         staffKey = new RSAKeyGenerator(2048).keyID("staff-integration").generate();
+        firebaseFixture = Files.createTempFile("mobilepay-firebase-test-", ".json");
+        String privateKey = Base64.getMimeEncoder(64, new byte[]{'\n'})
+                .encodeToString(staffKey.toRSAPrivateKey().getEncoded());
+        Files.writeString(firebaseFixture, JSON.writeValueAsString(Map.of(
+                "type", "service_account", "project_id", "mobilepay-test",
+                "client_email", "fixture@mobilepay-test.iam.gserviceaccount.com", "client_id", "12345",
+                "private_key_id", "fixture", "private_key", "-----BEGIN PRIVATE KEY-----\n" + privateKey + "\n-----END PRIVATE KEY-----\n",
+                "token_uri", provider.baseUrl() + "/mock-firebase-token")));
         staffSeed = Files.createTempFile("mobilepay-staff-test-", ".json");
         Files.writeString(staffSeed, JSON.writeValueAsString(List.of(
                 Map.of("email", LOCAL_ADMIN_EMAIL, "password", LOCAL_STAFF_PASSWORD, "role", "SECURITY_ADMIN"),
@@ -117,6 +127,7 @@ class MobilepayApplicationTests {
                 "--mobilepay.sms.enabled=true", "--mobilepay.sms.url=" + provider.baseUrl().replace("localhost", "127.0.0.1") + "/sms",
                 "--mobilepay.sms.mobile=test", "--mobilepay.sms.password=p+a&ss", "--mobilepay.sms.entity-id=entity",
                 "--mobilepay.sms.template-id=template", "--mobilepay.sms.api-key=key", "--mobilepay.sms.sender-id=PGInfo",
+                "--mobilepay.sms.default-app-hash=" + SMS_APP_HASH,
                 "--mobilepay.sms.otp-key=" + Base64.getEncoder().encodeToString(new byte[32]),
                 "--mobilepay.admin.enabled=true", "--mobilepay.admin.issuer=" + staffIssuer,
                 "--mobilepay.admin.jwk-set-uri=" + staffIssuer + "/jwks",
@@ -127,11 +138,12 @@ class MobilepayApplicationTests {
                 "--mobilepay.payonclick.tpin=4123", "--mobilepay.payonclick.webhook-secret=" + PROVIDER_WEBHOOK,
                 "--mobilepay.cashfree.environment=sandbox", "--mobilepay.cashfree.sandbox-loopback=" + gateway.baseUrl().replace("localhost", "127.0.0.1"),
                 "--mobilepay.cashfree.key-id=test-client", "--mobilepay.cashfree.key-secret=" + GATEWAY_WEBHOOK,
+                "--mobilepay.cashfree.webhook-url=https://example.test/webhooks/cashfree",
                 "--mobilepay.whatsapp.enabled=true", "--mobilepay.whatsapp.access-token=test-wa-token",
                 "--mobilepay.whatsapp.phone-number-id=1234567890", "--mobilepay.whatsapp.base-url=" + provider.baseUrl(),
                 "--mobilepay.whatsapp.gift-base-url=https://mobilepay.cafe",
-                "--mobilepay.firebase.enabled=true", "--mobilepay.firebase.project-id=mobilepay-f6898",
-                "--mobilepay.firebase.credentials-path=mobilepay-f6898-firebase-adminsdk-fbsvc-abcc372329.json");
+                "--mobilepay.firebase.enabled=true", "--mobilepay.firebase.project-id=mobilepay-test",
+                "--mobilepay.firebase.credentials-path=" + firebaseFixture);
         origin = "http://127.0.0.1:" + app.getWebServer().getPort();
         db = app.getBean(JdbcTemplate.class);
     }
@@ -145,6 +157,7 @@ class MobilepayApplicationTests {
         if (redis != null) redis.stop();
         if (postgres != null) postgres.stop();
         if (staffSeed != null) Files.deleteIfExists(staffSeed);
+        if (firebaseFixture != null) Files.deleteIfExists(firebaseFixture);
     }
 
     @BeforeEach
@@ -346,7 +359,7 @@ class MobilepayApplicationTests {
         var fresh = delivered(phone, null);
         assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, old, null).status());
         var id = JSON.readTree(fresh).path("challengeId").asString();
-        String wrong = "0000".equals(JSON.readTree(fresh).path("code").asString()) ? "0001" : "0000";
+        String wrong = "000000".equals(JSON.readTree(fresh).path("code").asString()) ? "000001" : "000000";
         for (int i = 0; i < 3; i++) {
             assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, JSON.writeValueAsString(Map.of(
                     "challengeId", id, "code", wrong, "deviceName", "Test")), null).status());
@@ -391,19 +404,33 @@ class MobilepayApplicationTests {
     }
 
     private static String delivered(String phone, String access) throws Exception {
+        return delivered(phone, access, null);
+    }
+
+    @Test
+    void otpRetrieverUsesSixDigitsAndTheServerApprovedHash() throws Exception {
+        String body = delivered("9888100004", null, "AnotherHash");
+        assertEquals(200, send("POST", "/api/v1/auth/otp/verify", null, body, null).status());
+        assertEquals(400, send("POST", "/api/v1/auth/otp/verify", null, body, null).status());
+    }
+
+    private static String delivered(String phone, String access, String appHash) throws Exception {
         provider.stubFor(get(urlPathEqualTo("/sms")).withQueryParam("mobile", equalTo("test"))
                 .withQueryParam("pass", equalTo("p+a&ss")).withQueryParam("restype", equalTo("json"))
                 .withQueryParam("apikey", equalTo("key")).withQueryParam("peid", equalTo("entity"))
                 .withQueryParam("templateid", equalTo("template")).withQueryParam("senderid", equalTo("PGInfo"))
                 .willReturn(okJson("{\"status\":\"000\",\"messageid\":\"accepted\"}")));
         var reply = send("POST", access == null ? "/api/v1/auth/otp/request" : "/api/v1/auth/phone/request", access,
-                JSON.writeValueAsString(Map.of("phone", phone)), null);
+                JSON.writeValueAsString(appHash == null ? Map.of("phone", phone) : Map.of("phone", phone, "appHash", appHash)), null);
         assertEquals(202, reply.status(), reply.body());
         assertEquals(300, reply.json().path("expiresInSeconds").asInt());
         assertEquals(30, reply.json().path("resendAfterSeconds").asInt());
         assertFalse(reply.json().has("code"));
+        int length = 6;
+        assertEquals(length, reply.json().path("codeLength").asInt());
         var messages = provider.findAll(getRequestedFor(urlPathEqualTo("/sms")).withQueryParam("to", equalTo(phone)));
-        var pattern = java.util.regex.Pattern.compile("Dear User, PGInfo login verification code is ([0-9]{4})[.] This OTP is valid for 5 minutes[.] Do not share this OTP with anyone[.] - PGInfo");
+        var pattern = java.util.regex.Pattern.compile("<#> Dear User, aiBus login verification code is ([0-9]{" + length
+                + "})[.] Valid for 5 minutes[.] Do not share[.]\n\n" + SMS_APP_HASH);
         String id = reply.json().path("challengeId").asString();
         String mac = db.queryForObject("SELECT code_mac FROM phone_challenge WHERE challenge_id=?::uuid", String.class, id);
         String code = messages.stream().map(sms -> pattern.matcher(sms.queryParameter("msg").firstValue()))
@@ -766,6 +793,41 @@ class MobilepayApplicationTests {
     }
 
     @Test
+    void lateCashfreeCaptureRefundsGiftWithoutOpeningClaim() throws Exception {
+        String capture = "56789012";
+        stubCheckout(capture, 19900, 19900);
+        stubQuote();
+        provider.stubFor(get(urlEqualTo("/ext/v1/recharge/operators?service=PREPAID")).willReturn(okJson("""
+                {"success":true,"data":{"operators":[{"operator_id":2,"name":"Jio","service":"PREPAID","is_available":true}]}}
+                """)));
+        String token = fundedCustomer();
+        var gift = send("POST", "/api/v1/gifts", token, """
+                {"category":"RECHARGE","recipientName":"Test recipient","recipientPhone":"9888100006",
+                 "payload":{"operatorId":2,"amountMinor":19900}}
+                """, unique("late-gift"));
+        assertEquals(200, gift.status(), gift.body());
+        String id = gift.json().path("paymentId").asString();
+        String code = gift.json().path("giftCode").asString();
+        await(() -> "PENDING_PAYMENT".equals(status(id)));
+        db.update("UPDATE payment SET status='EXPIRED' WHERE id=?::uuid", id);
+        stubRefund(id, capture);
+        String event = """
+                {"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":"%s"},"payment":{"cf_payment_id":"%s"}}}
+                """.formatted(id, capture);
+        signedEvent(event, true);
+        signedEvent(event.replace("\"data\"", "\"event_time\":\"different delivery\",\"data\""), true);
+        await(() -> "REFUND_PENDING".equals(status(id)) || "REFUNDED".equals(status(id)));
+        advance(id);
+        await(() -> "REFUNDED".equals(status(id)));
+        assertEquals("REFUNDED", giftStatus(code, token));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM webhook_delivery WHERE source='CASHFREE' AND delivery_id=?",
+                Integer.class, id + ":" + capture));
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM gift_event WHERE event_type='GIFT_FUNDED' AND gift_id=?::uuid",
+                Integer.class, gift.json().path("id").asString()));
+        provider.verify(0, postRequestedFor(urlEqualTo("/ext/v1/recharge/recharge")));
+    }
+
+    @Test
     void externalRefundPreventsFulfillment() throws Exception {
         String capture = "34567890";
         stubCheckout(capture, 19900, 19900);
@@ -821,7 +883,7 @@ class MobilepayApplicationTests {
                 {"success":true,"data":{"operators":[{"operator_id":2,"name":"Jio","service":"PREPAID","is_available":true}]}}
                 """)));
         provider.stubFor(get(urlEqualTo("/ext/v1/recharge/quote?amount=199&operator_id=2")).willReturn(okJson("""
-                {"success":true,"data":{"service":"PREPAID","operator_id":2,"sufficient":true,"wallet_balance":12000.00}}
+                {"success":true,"data":{"service":"PREPAID","operator_id":2,"amount":199,"sufficient":true,"wallet_balance":12000.00}}
                 """)));
 
         // Categories endpoint includes active RECHARGE + roadmap categories
@@ -875,7 +937,8 @@ class MobilepayApplicationTests {
         assertEquals(200, publicPreview.status(), publicPreview.body());
         assertEquals("••••••3210", publicPreview.json().path("maskedRecipientPhone").asString());
         assertFalse(publicPreview.body().contains(recipientPhone));
-        assertEquals("Madhav", publicPreview.json().path("senderName").asString());
+        assertEquals("A MobilePay friend", publicPreview.json().path("senderName").asString());
+        assertTrue(publicPreview.json().path("message").isNull());
 
         // Verify invitation WhatsApp template was dispatched
         await(() -> db.queryForObject(
@@ -1050,7 +1113,7 @@ class MobilepayApplicationTests {
                 .filter(u -> u.startsWith("/sms?") && u.contains(tenDigitPhone))
                 .findFirst().orElseThrow();
         var decoded = java.net.URLDecoder.decode(smsReq, java.nio.charset.StandardCharsets.UTF_8);
-        var m = java.util.regex.Pattern.compile("code is ([0-9]{4})").matcher(decoded);
+        var m = java.util.regex.Pattern.compile("code is ([0-9]{6})").matcher(decoded);
         assertTrue(m.find(), "OTP not found in SMS URL: " + decoded);
         smsCode.set(m.group(1));
         var verify = send("POST", "/api/v1/auth/otp/verify", null,
@@ -1065,7 +1128,9 @@ class MobilepayApplicationTests {
                 """;
         var amount = java.math.BigDecimal.valueOf(expectedAmount, 2);
         gateway.stubFor(post(urlEqualTo("/pg/orders")).withHeader("x-client-id", equalTo("test-client"))
-                .withHeader("x-api-version", equalTo("2025-01-01")).willReturn(okJson(order.formatted("{{jsonPath request.body '$.order_id'}}", amount))
+                .withHeader("x-api-version", equalTo("2025-01-01"))
+                .withRequestBody(matchingJsonPath("$.order_meta.notify_url", equalTo("https://example.test/webhooks/cashfree")))
+                .willReturn(okJson(order.formatted("{{jsonPath request.body '$.order_id'}}", amount))
                 .withTransformers("response-template")));
         gateway.stubFor(get(urlMatching("/pg/orders/[a-f0-9-]+")).willReturn(okJson(order.replace("ACTIVE", "PAID").formatted("{{request.pathSegments.[2]}}", amount)).withTransformers("response-template")));
         gateway.stubFor(get(urlMatching("/pg/orders/[a-f0-9-]+/refunds")).willReturn(okJson("[]")));

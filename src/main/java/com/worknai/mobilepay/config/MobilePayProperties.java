@@ -19,7 +19,14 @@ public record MobilePayProperties(String dataKey, boolean moneyEnabled, boolean 
         }
     }
 
-    public record Cashfree(String environment, String keyId, String keySecret, URI sandboxLoopback) {
+    public record Cashfree(String environment, String keyId, String keySecret, URI sandboxLoopback, URI webhookUrl) {
+        public Cashfree {
+            if (webhookUrl != null && (!"https".equals(webhookUrl.getScheme()) || webhookUrl.getHost() == null
+                    || webhookUrl.getUserInfo() != null || webhookUrl.getFragment() != null)) {
+                throw new IllegalStateException("CASHFREE_WEBHOOK_URL must be an HTTPS callback URL");
+            }
+        }
+
         public URI url() {
             return switch (environment) {
                 case "production" -> URI.create("https://api.cashfree.com");

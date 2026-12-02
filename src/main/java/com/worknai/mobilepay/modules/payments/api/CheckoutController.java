@@ -8,6 +8,7 @@ import com.worknai.mobilepay.modules.payments.application.PaymentVerification;
 import com.worknai.mobilepay.modules.payments.domain.PaymentGateway;
 import com.worknai.mobilepay.modules.payments.domain.PaymentView;
 import com.worknai.mobilepay.modules.payments.infrastructure.PaymentStore;
+import com.worknai.mobilepay.modules.risk.application.RateLimits;
 import com.worknai.mobilepay.security.CustomerPrincipal;
 import jakarta.servlet.http.HttpServletResponse;
 import java.time.Clock;
@@ -26,13 +27,16 @@ class CheckoutController {
     private final MobilePayProperties properties;
     private final Clock clock;
     private final PaymentGateway gateway;
+    private final RateLimits limits;
 
-    CheckoutController(PaymentStore store, PaymentSignals signals, MobilePayProperties properties, Clock clock, PaymentGateway gateway) {
+    CheckoutController(PaymentStore store, PaymentSignals signals, MobilePayProperties properties, Clock clock,
+                       PaymentGateway gateway, RateLimits limits) {
         this.gateway = gateway;
         this.store = store;
         this.signals = signals;
         this.properties = properties;
         this.clock = clock;
+        this.limits = limits;
     }
 
     @GetMapping("/{id}/session")
@@ -44,6 +48,7 @@ class CheckoutController {
         if (!id.toString().equals(PaymentView.of(payment, clock.instant()).checkoutOrderId())) {
             throw ApiException.conflict("CHECKOUT_CLOSED");
         }
+        limits.count("checkout-session", customer.id().toString(), 20, 60_000);
         JsonNode order;
         try {
             order = gateway.order(id);

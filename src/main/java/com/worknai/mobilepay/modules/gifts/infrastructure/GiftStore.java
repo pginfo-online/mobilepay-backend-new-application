@@ -53,6 +53,10 @@ public class GiftStore {
         return query("SELECT * FROM gift_order WHERE id = ? FOR UPDATE", id);
     }
 
+    public Optional<GiftOrder> byIdForSweep(UUID id) {
+        return query("SELECT * FROM gift_order WHERE id = ? FOR UPDATE SKIP LOCKED", id);
+    }
+
     public Optional<GiftOrder> byPaymentId(UUID paymentId) {
         return query("SELECT * FROM gift_order WHERE payment_id = ?", paymentId);
     }
@@ -90,13 +94,15 @@ public class GiftStore {
         if (before == null) {
             return jdbc.query("""
                     SELECT * FROM gift_order
-                    WHERE (claimed_by = ? OR (recipient_phone = ? AND status <> 'PAYMENT_PENDING'))
+                    WHERE (claimed_by = ? OR (recipient_phone = ? AND status <> 'PAYMENT_PENDING'
+                        AND EXISTS (SELECT 1 FROM payment WHERE id = gift_order.payment_id AND capture_id IS NOT NULL)))
                     ORDER BY created_at DESC, id DESC LIMIT ?
                     """, this::map, ownerId, phone, limit);
         }
         return jdbc.query("""
                 SELECT * FROM gift_order
-                WHERE (claimed_by = ? OR (recipient_phone = ? AND status <> 'PAYMENT_PENDING'))
+                WHERE (claimed_by = ? OR (recipient_phone = ? AND status <> 'PAYMENT_PENDING'
+                    AND EXISTS (SELECT 1 FROM payment WHERE id = gift_order.payment_id AND capture_id IS NOT NULL)))
                   AND (created_at, id) < (?, ?)
                 ORDER BY created_at DESC, id DESC LIMIT ?
                 """, this::map, ownerId, phone, Timestamp.from(before), beforeId, limit);
@@ -150,23 +156,23 @@ public class GiftStore {
         jdbc.update("UPDATE gift_order SET reminder_sent_at = now(), updated_at = now() WHERE id = ?", giftId);
     }
 
-    public List<GiftOrder> dueForExpiry(int limit) {
-        return jdbc.query("""
-                SELECT * FROM gift_order
+    public List<UUID> dueForExpiry(int limit) {
+        return jdbc.queryForList("""
+                SELECT id FROM gift_order
                 WHERE status = 'READY_TO_CLAIM' AND expires_at <= now()
-                ORDER BY expires_at ASC LIMIT ? FOR UPDATE SKIP LOCKED
-                """, this::map, limit);
+                ORDER BY expires_at ASC LIMIT ?
+                """, UUID.class, limit);
     }
 
-    public List<GiftOrder> dueForReminder(int delayHours, int limit) {
-        return jdbc.query("""
-                SELECT * FROM gift_order
+    public List<UUID> dueForReminder(int delayHours, int limit) {
+        return jdbc.queryForList("""
+                SELECT id FROM gift_order
                 WHERE status = 'READY_TO_CLAIM'
                   AND reminder_sent_at IS NULL
                   AND expires_at > now() + interval '2 hours'
-                  AND created_at <= now() - (? * interval '1 hour')
-                ORDER BY created_at ASC LIMIT ? FOR UPDATE SKIP LOCKED
-                """, this::map, delayHours, limit);
+                  AND updated_at <= now() - (? * interval '1 hour')
+                ORDER BY expires_at ASC LIMIT ?
+                """, UUID.class, delayHours, limit);
     }
 
     public void recordEvent(UUID giftId, UUID actorId, String eventType, String detail) {

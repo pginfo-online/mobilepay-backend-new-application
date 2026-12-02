@@ -99,6 +99,7 @@ mobilepay:
   sms:
     enabled: ${SMS_ENABLED:false}
     url: ${SMS_GATEWAY_URL:}
+    gateway-host: ${SMS_GATEWAY_HOST:}
     mobile: ${SMS_GATEWAY_MOBILE:}
     password: ${SMS_GATEWAY_PASSWORD:}
     entity-id: ${SMS_GATEWAY_PEID:}
@@ -109,6 +110,9 @@ mobilepay:
     cooldown-seconds: ${OTP_RESEND_COOLDOWN_SECONDS:30}
     simulate: ${SMS_SIMULATE:false}
     hourly-limit: ${SMS_HOURLY_LIMIT:1000}
+    default-app-hash: ${SMS_DEFAULT_APP_HASH:}
+    message-template: ${SMS_MESSAGE_TEMPLATE:}
+    code-length: ${OTP_LENGTH:}
   admin:
     enabled: ${MOBILEPAY_ADMIN_ENABLED:false}
     issuer: ${MOBILEPAY_ADMIN_ISSUER:}
@@ -138,6 +142,7 @@ mobilepay:
     environment: ${CASHFREE_ENVIRONMENT:sandbox}
     key-id: ${CASHFREE_KEY_ID:}
     key-secret: ${CASHFREE_KEY_SECRET:}
+    webhook-url: ${CASHFREE_WEBHOOK_URL:}
   risk:
     daily-order-limit: ${MOBILEPAY_DAILY_ORDER_LIMIT:40}
     daily-amount-limit-minor: ${MOBILEPAY_DAILY_AMOUNT_LIMIT_MINOR:20000000}
@@ -154,6 +159,7 @@ mobilepay:
     gift-base-url: ${GIFT_PUBLIC_BASE_URL:https://mobilepay.cafe}
   gifts:
     enabled: ${GIFT_ME_ENABLED:true}
+    sweep-interval-ms: ${GIFT_SWEEP_INTERVAL_MS:5000}
     claim-ttl-hours: ${GIFT_CLAIM_TTL_HOURS:72}
     reminder-delay-hours: ${GIFT_REMINDER_DELAY_HOURS:24}
   cloudinary:

@@ -8,7 +8,6 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
-import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.function.Function;
@@ -95,11 +94,17 @@ public class ProviderHttp {
                     int status = response.getStatusCode().value();
                     byte[] bytes = response.getBody().readNBytes(2_000_001);
                     if (bytes.length == 0 || bytes.length > 2_000_000) {
-                        throw invalidResponse();
+                        throw invalidResponse(status);
                     }
-                    return new Reply(status, transport.mapper().readTree(bytes));
+                    try {
+                        JsonNode json = transport.mapper().readTree(bytes);
+                        if (json == null || json.isNull() || json.isMissingNode()) throw invalidResponse(status);
+                        return new Reply(status, json);
+                    } catch (tools.jackson.core.JacksonException ignored) {
+                        throw invalidResponse(status);
+                    }
                 });
-            } catch (RestClientException | tools.jackson.core.JacksonException ignored) {
+            } catch (RestClientException ignored) {
                 throw new ProviderFailure(0, "PROVIDER_RESPONSE_UNKNOWN", false);
             }
         }
@@ -107,5 +112,11 @@ public class ProviderHttp {
 
     public static ProviderFailure invalidResponse() {
         return new ProviderFailure(502, "INVALID_PROVIDER_RESPONSE", false);
+    }
+
+    private static ProviderFailure invalidResponse(int status) {
+        // Retain HTTP backpressure without treating a non-JSON 404 as an authoritative order lookup.
+        return status == 408 || status == 429 || status >= 500
+                ? new ProviderFailure(status, "INVALID_PROVIDER_RESPONSE", false) : invalidResponse();
     }
 }

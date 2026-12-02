@@ -24,18 +24,26 @@ Use the supplied Supabase session-pooler host on port 5432 as a JDBC URL. Put th
 Start Redis locally and check that `redis-cli ping` returns `PONG`. On macOS with Homebrew, use `brew services start redis` if Redis is stopped. Run from this directory with Java 25.
 
 ```sh
+
 (
+  export JAVA_HOME="/Library/Java/JavaVirtualMachines/temurin-25.jdk/Contents/Home"
+  export PATH="$JAVA_HOME/bin:$PATH"
+  java -version
+  ./mvnw -version
   set -a
   . ./.env
   set +a
   SPRING_PROFILES_ACTIVE=local SPRING_FLYWAY_SCHEMAS=mobilepay \
-    SERVER_ADDRESS=127.0.0.1 \
+    SERVER_ADDRESS=0.0.0.0 \
     MOBILEPAY_RABBIT_ENABLED=false MANAGEMENT_HEALTH_RABBIT_ENABLED=false \
-    ./mvnw spring-boot:run
+    ./mvnw -e spring-boot:run
 )
+
+
+
 ```
 
-Verify the server at [readiness](http://localhost:8080/actuator/health/readiness) and open [Swagger UI](http://localhost:8080/swagger-ui/index.html). Keep the terminal running while using the [Android client](../MobilepayAndroid/README.md).
+Verify the server at [readiness](http://localhost:8080/actuator/health/readiness) and open [Swagger UI](http://localhost:8080/swagger-ui/index.html). To test from a phone, keep it on the same Wi-Fi and use `http://192.168.1.81:8080/` as the Android debug API URL. Keep the terminal running while using the [Android client](../MobilepayAndroid/README.md).
 
 Sign-in and account creation can be tested with payment creation disabled. Recharge and bill catalogues require Payonclick credentials. Full test checkout also requires the Payonclick TPIN and both providers’ webhook secrets. Keep the same `MOBILEPAY_DATA_KEY` for the database so previously encrypted records remain readable.
 

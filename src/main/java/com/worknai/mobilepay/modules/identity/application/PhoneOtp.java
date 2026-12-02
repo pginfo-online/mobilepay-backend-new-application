@@ -48,20 +48,26 @@ public class PhoneOtp {
         limits.count("otp-send-total", "gateway", config.hourlyLimit(), 3_600_000);
 
         UUID id = UUID.randomUUID();
-        String code = String.format(Locale.ROOT, "%04d", RANDOM.nextInt(10_000));
+        int length = config.codeLength();
+        String code = String.format(Locale.ROOT, "%0" + length + "d", RANDOM.nextInt(length == 6 ? 1_000_000 : 10_000));
         // Reserve without holding a database connection while waiting on the gateway.
         jdbc.update("""
                 INSERT INTO phone_challenge (phone, pending_id, expires_at) VALUES (?, ?, now())
                 ON CONFLICT (phone) DO UPDATE SET pending_id = excluded.pending_id, touched_at = now()
                 """, phone, id);
-        sms.send(phone, code);
+        try {
+            sms.send(phone, code);
+        } catch (ApiException failure) {
+            jdbc.update("UPDATE phone_challenge SET pending_id = NULL WHERE phone = ? AND pending_id = ?", phone, id);
+            throw failure;
+        }
         int active = jdbc.update("""
                 UPDATE phone_challenge SET challenge_id = ?, code_mac = ?, link_session = ?, pending_id = NULL,
                     attempts_left = 3, expires_at = now() + interval '5 minutes', touched_at = now()
                 WHERE phone = ? AND pending_id = ?
                 """, id, mac(id, code), linking == null ? null : linking.sessionId(), phone, id);
         if (active == 0) throw ApiException.conflict("OTP_SUPERSEDED");
-        return new Challenge(id, 300, config.cooldownSeconds());
+        return new Challenge(id, 300, config.cooldownSeconds(), length);
     }
 
     @Transactional
@@ -117,6 +123,6 @@ public class PhoneOtp {
         return Crypto.hmac(config.otpKey(), Crypto.utf8("phone-otp:" + challenge + ":" + code));
     }
 
-    public record Challenge(UUID challengeId, int expiresInSeconds, int resendAfterSeconds) {}
+    public record Challenge(UUID challengeId, int expiresInSeconds, int resendAfterSeconds, int codeLength) {}
     private record Attempt(String phone, String mac) {}
 }

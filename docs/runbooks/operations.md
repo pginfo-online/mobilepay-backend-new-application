@@ -12,7 +12,7 @@
 
 Pause new orders on the existing deployment. Allow pending checkouts, refunds and refundable gifts to settle, and reconcile remaining exceptions against the original merchant account. Historical ledger entries retain their original clearing account. New Android checkout requires the updated app and backend together.
 
-Apply migration V9 and the runtime grants. Set `CASHFREE_KEY_ID`, `CASHFREE_KEY_SECRET` and `CASHFREE_ENVIRONMENT` on both API and worker. Use `sandbox` for acceptance testing and `production` for the live account. In the corresponding Cashfree merchant dashboard register the public HTTPS endpoint `/webhooks/cashfree` with version 2025-01-01. Subscribe to payment success and dispute created, updated and closed events. Verify delivery and enable new orders after an approved end-to-end checkout and refund.
+Apply migrations through V10 and the runtime grants. Set `CASHFREE_KEY_ID`, `CASHFREE_KEY_SECRET` and `CASHFREE_ENVIRONMENT` on both API and worker. Use `sandbox` for acceptance testing and `production` for the live account. Set `CASHFREE_WEBHOOK_URL` to the public HTTPS endpoint that forwards to `/webhooks/cashfree`. Register the same URL in the matching Cashfree merchant dashboard with version 2025-01-01. Subscribe to payment success and dispute created, updated and closed events. Verify delivery and enable new orders after an approved end-to-end checkout and refund.
 
 ## Investigate a stuck payment
 

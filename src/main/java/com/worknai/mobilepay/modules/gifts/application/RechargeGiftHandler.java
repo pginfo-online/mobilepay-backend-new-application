@@ -65,8 +65,10 @@ public class RechargeGiftHandler implements GiftCategoryHandler {
         if (payload == null || !payload.isObject()) {
             throw ApiException.invalid("GIFT_PAYLOAD_REQUIRED");
         }
-        int operatorId = payload.path("operatorId").asInt(-1);
-        long amountMinor = payload.path("amountMinor").asLong(-1);
+        JsonNode operatorValue = payload.path("operatorId");
+        JsonNode amountValue = payload.path("amountMinor");
+        int operatorId = operatorValue.isIntegralNumber() && operatorValue.canConvertToInt() ? operatorValue.asInt() : -1;
+        long amountMinor = amountValue.isIntegralNumber() && amountValue.canConvertToLong() ? amountValue.asLong() : -1;
         if (operatorId <= 0) {
             throw ApiException.invalid("OPERATOR_REQUIRED");
         }
@@ -75,14 +77,7 @@ public class RechargeGiftHandler implements GiftCategoryHandler {
         }
         String localNumber = Inputs.accountNumber(payload.path("number").asString(""), true);
 
-        String operatorName = resolveOperatorName(operatorId, payload.path("operatorName").asString(""));
-        JsonNode quote = catalogue.live(RECHARGE + "/quote", Map.of("operator_id", operatorId, "amount", amountMinor / 100));
-        if (!"PREPAID".equals(quote.path("service").asString()) || quote.path("operator_id").asInt(-1) != operatorId) {
-            throw ApiException.invalid("INVALID_OPERATOR_FOR_SERVICE");
-        }
-        if (!quote.path("sufficient").asBoolean(false)) {
-            throw ApiException.invalid("PLAN_UNAVAILABLE");
-        }
+        String operatorName = resolveOperatorName(operatorId);
 
         String circleCode = payload.path("circleCode").asString("");
         String planSummary = payload.path("planSummary").asString("").strip();
@@ -117,7 +112,7 @@ public class RechargeGiftHandler implements GiftCategoryHandler {
         return new ValidatedGift(amountMinor, paymentTarget, details, summary);
     }
 
-    private String resolveOperatorName(int operatorId, String fallbackName) {
+    private String resolveOperatorName(int operatorId) {
         JsonNode operatorsNode = catalogue.cached(RECHARGE + "/operators", Map.of("service", "PREPAID"), Duration.ofMinutes(10))
                 .path("operators");
         if (operatorsNode.isArray()) {
@@ -134,8 +129,7 @@ public class RechargeGiftHandler implements GiftCategoryHandler {
             }
             throw ApiException.invalid("INVALID_OPERATOR_FOR_SERVICE");
         }
-        String clean = fallbackName == null ? "" : fallbackName.strip();
-        return clean.isEmpty() ? "Operator #" + operatorId : clean;
+        throw ApiException.unavailable("INVALID_PROVIDER_RESPONSE");
     }
 
     @Override

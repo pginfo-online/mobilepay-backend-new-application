@@ -1,9 +1,9 @@
 package com.worknai.mobilepay.modules.gifts.application;
 
 import com.worknai.mobilepay.config.GiftProperties;
-import com.worknai.mobilepay.modules.gifts.domain.GiftOrder;
 import com.worknai.mobilepay.modules.gifts.infrastructure.GiftStore;
 import java.util.List;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,7 +26,7 @@ public class GiftLifecycleWorker {
         this.workerEnabled = workerEnabled;
     }
 
-    @Scheduled(fixedDelay = 60_000, scheduler = "taskScheduler")
+    @Scheduled(fixedDelayString = "${mobilepay.gifts.sweep-interval-ms:5000}", scheduler = "taskScheduler")
     public void sweep() {
         if (!workerEnabled || !properties.enabled()) {
             return;
@@ -36,23 +36,23 @@ public class GiftLifecycleWorker {
     }
 
     public void expireDueGifts() {
-        List<GiftOrder> due = store.dueForExpiry(20);
-        for (GiftOrder gift : due) {
+        List<UUID> due = store.dueForExpiry(100);
+        for (UUID gift : due) {
             try {
                 service.expireGift(gift);
             } catch (RuntimeException ex) {
-                LOG.error("Failed to expire gift id={} err={}", gift.id(), ex.getMessage());
+                LOG.error("Failed to expire gift id={} errorType={}", gift, ex.getClass().getSimpleName());
             }
         }
     }
 
     public void sendReminders() {
-        List<GiftOrder> due = store.dueForReminder(properties.reminderDelayHours(), 20);
-        for (GiftOrder gift : due) {
+        List<UUID> due = store.dueForReminder(properties.reminderDelayHours(), 100);
+        for (UUID gift : due) {
             try {
                 service.sendScheduledReminder(gift);
             } catch (RuntimeException ex) {
-                LOG.error("Failed to send gift reminder id={} err={}", gift.id(), ex.getMessage());
+                LOG.error("Failed to send gift reminder id={} errorType={}", gift, ex.getClass().getSimpleName());
             }
         }
     }

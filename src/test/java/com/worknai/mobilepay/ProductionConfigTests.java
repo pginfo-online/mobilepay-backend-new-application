@@ -3,6 +3,7 @@ package com.worknai.mobilepay;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.worknai.mobilepay.config.MobilePayProperties;
+import com.worknai.mobilepay.config.SmsProperties;
 import com.worknai.mobilepay.modules.admin.application.LocalStaffPasswords;
 import java.net.URI;
 import java.util.Base64;
@@ -82,6 +83,19 @@ class ProductionConfigTests {
                     props.cors().allowedOrigins());
             assertEquals(URI.create("https://payonclick.in"), props.payonclick().url());
         });
+    }
+
+    @Test
+    void approvedFourDigitSmsKeepsRetrieverHashAndSeparateRoutingHost() {
+        var sms = new SmsProperties(true, false, 30, URI.create("https://gateway.example.test/send"),
+                "fixture", "password", "entity", "template", "api-key", "SENDER",
+                Base64.getEncoder().encodeToString(new byte[32]), 100, "AbCdEfGhIjK", null, 4,
+                "tenant.example.test");
+        assertEquals(4, sms.codeLength());
+        assertEquals("gateway.example.test", sms.url().getHost());
+        assertEquals("tenant.example.test", sms.gatewayHost());
+        assertEquals("<#> Dear User, aiBus login verification code is 0123. Valid for 5 minutes. Do not share.\n\nAbCdEfGhIjK",
+                sms.message("0123"));
     }
 
     @Test

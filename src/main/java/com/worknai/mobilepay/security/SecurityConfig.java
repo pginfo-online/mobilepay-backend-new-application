@@ -190,6 +190,7 @@ class SecurityConfig {
             try {
                 if (path.startsWith("/api/")) {
                     limits.count("api-ip", request.getRemoteAddr(), 600, 60_000);
+                    if (path.startsWith("/api/v1/auth/")) response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                     if (path.equals("/api/v1/admin") || path.startsWith("/api/v1/admin/")) {
                         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                         limits.count("api-staff-ip", request.getRemoteAddr(), 180, 60_000);

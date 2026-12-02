@@ -20,7 +20,7 @@ import com.worknai.mobilepay.modules.refunds.application.RefundWorkflow;
 import jakarta.annotation.PreDestroy;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -138,8 +138,8 @@ public class PaymentWorker {
         }
         return switch (claim.stage()) {
             case CREATE_ORDER -> createOrder(claim, payment);
-            case LOOKUP_ORDER -> lookupOrder(claim, payment);
-            case CHECK_CAPTURE -> checkCapture(payment);
+            case LOOKUP_ORDER -> lookupOrder(payment);
+            case CHECK_CAPTURE -> checkCapture(claim, payment);
             case SEND_PROVIDER -> sendProvider(claim, payment);
             case CHECK_PROVIDER -> checkProvider(claim, payment);
             case START_REFUND -> PaymentDecision.change(CHECK_REFUND, 0, REFUND_OPEN, null);
@@ -171,20 +171,26 @@ public class PaymentWorker {
         return ready(payment, gateway.createOrder(payment));
     }
 
-    private PaymentDecision lookupOrder(Claim claim, Payment payment) {
-        return ready(payment, gateway.order(payment.id()));
+    private PaymentDecision lookupOrder(Payment payment) {
+        try {
+            return ready(payment, gateway.order(payment.id()));
+        } catch (ProviderFailure failure) {
+            if (!failure.notFound()) throw failure;
+            if (expired(payment)) return PaymentDecision.change(DONE, 0, CHECKOUT_EXPIRED, null);
+            return ready(payment, gateway.createOrder(payment));
+        }
     }
 
     private PaymentDecision ready(Payment payment, JsonNode order) {
         return PaymentDecision.change(CHECK_CAPTURE, 15, ORDER_READY, PaymentVerification.order(order, payment));
     }
 
-    private PaymentDecision checkCapture(Payment payment) {
+    private PaymentDecision checkCapture(Claim claim, Payment payment) {
         JsonNode items = gateway.paymentsForOrder(payment.orderId());
         if (!items.isArray()) {
             throw ProviderHttp.invalidResponse();
         }
-        var captures = new ArrayList<String>();
+        var captures = new LinkedHashSet<String>();
         for (JsonNode candidate : items) {
             String status = candidate.path("payment_status").asString("");
             if ("SUCCESS".equals(status)) {
@@ -216,12 +222,16 @@ public class PaymentWorker {
                     return PaymentDecision.issue(REVIEW, 0, NONE, "UNEXPECTED_GATEWAY_REFUND");
                 }
             }
+            if (payment.status() == PaymentStatus.EXPIRED || expired(payment)) {
+                return PaymentDecision.change(START_REFUND, 0, CAPTURED_AFTER_EXPIRY, captures.getFirst());
+            }
             return PaymentDecision.change(payment.kind().isGift() ? DONE : SEND_PROVIDER, 0, CAPTURED, captures.getFirst());
         }
         boolean deadlinePassed = expired(payment);
         boolean closePolling = clock.instant().isAfter(payment.checkoutExpiresAt().plus(Duration.ofDays(2)));
-        return PaymentDecision.change(closePolling ? DONE : CHECK_CAPTURE, deadlinePassed ? 600 : 45,
-                deadlinePassed ? CHECKOUT_EXPIRED : NONE, null);
+        long delay = deadlinePassed ? 600 : Math.min(180, 30L << Math.min(claim.attempt(), 3));
+        return PaymentDecision.change(closePolling ? DONE : CHECK_CAPTURE, delay + jitter(payment),
+                deadlinePassed && payment.status() != PaymentStatus.EXPIRED ? CHECKOUT_EXPIRED : NONE, null);
     }
 
     private PaymentDecision sendProvider(Claim claim, Payment payment) {
@@ -285,7 +295,7 @@ public class PaymentWorker {
                 }
                 yield new PaymentDecision(DONE, 0, FULFILLED, reference, network, debit, null);
             }
-            case "PENDING" -> PaymentDecision.change(CHECK_PROVIDER, submitted ? pollDelay(fulfillmentKind) : 45,
+            case "PENDING" -> PaymentDecision.change(CHECK_PROVIDER, pollDelay(fulfillmentKind, payment),
                     PROVIDER_PENDING, reference);
             case "FAILED" -> refunded
                     ? new PaymentDecision(START_REFUND, 0, FAILED, reference, null, providerDebit(payment, fulfillmentKind, data), null)

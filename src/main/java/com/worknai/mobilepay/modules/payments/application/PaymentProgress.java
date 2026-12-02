@@ -1,5 +1,6 @@
 package com.worknai.mobilepay.modules.payments.application;
 
+import com.worknai.mobilepay.common.ApiException;
 import com.worknai.mobilepay.modules.audit.application.AuditLog;
 import com.worknai.mobilepay.modules.notifications.application.PaymentNotifications;
 import com.worknai.mobilepay.modules.payments.domain.Payment;
@@ -86,11 +87,12 @@ public class PaymentProgress {
                 clearTarget(id);
                 change(id, PaymentStatus.REJECTED);
             }
-            case CAPTURED -> {
+            case CAPTURED, CAPTURED_AFTER_EXPIRY -> {
                 jdbc.update("UPDATE payment SET capture_id = ? WHERE id = ?", decision.reference(), id);
                 wallet.reserve(id, payment.amountMinor());
                 reconciliation.resolve(id, "GATEWAY_CAPTURE_UNVERIFIED");
-                change(id, PaymentStatus.FUNDED);
+                if (decision.effect() == PaymentDecision.Effect.CAPTURED_AFTER_EXPIRY) clearTarget(id);
+                change(id, decision.effect() == PaymentDecision.Effect.CAPTURED ? PaymentStatus.FUNDED : PaymentStatus.REFUND_PENDING);
             }
             case PROVIDER_REFERENCE -> providerReference(id, decision.reference());
             case PROVIDER_PENDING -> {
@@ -190,8 +192,8 @@ public class PaymentProgress {
     @Transactional
     public void initiateGiftRefund(UUID paymentId, String issue) {
         Payment payment = store.byId(paymentId).orElseThrow();
-        if (!payment.kind().isGift() || payment.status() != PaymentStatus.FUNDED) {
-            return;
+        if (!payment.kind().isGift() || payment.status() != PaymentStatus.FUNDED || !work.triggerRefundFromDone(paymentId)) {
+            throw ApiException.conflict("GIFT_REFUND_UNAVAILABLE");
         }
         jdbc.update("UPDATE payment SET last_issue = ? WHERE id = ?", issue, paymentId);
         clearTarget(paymentId);
@@ -203,15 +205,14 @@ public class PaymentProgress {
             audit.record(null, paymentId, "PAYMENT_FAILED");
             meters.counter("mobilepay.payment.transition", "status", "FAILED").increment();
         }
-        if (work.triggerRefundFromDone(paymentId)) {
-            jdbc.update("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'WORK_AVAILABLE')", paymentId);
-        }
+        jdbc.update("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'WORK_AVAILABLE')", paymentId);
     }
 
     @Transactional
     public void wakeGiftFulfillment(UUID paymentId) {
-        if (work.reopenForFulfillment(paymentId)) {
-            jdbc.update("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'WORK_AVAILABLE')", paymentId);
+        if (!work.reopenForFulfillment(paymentId)) {
+            throw ApiException.conflict("GIFT_FULFILLMENT_UNAVAILABLE");
         }
+        jdbc.update("INSERT INTO outbox_event (payment_id, event_type) VALUES (?, 'WORK_AVAILABLE')", paymentId);
     }
 }

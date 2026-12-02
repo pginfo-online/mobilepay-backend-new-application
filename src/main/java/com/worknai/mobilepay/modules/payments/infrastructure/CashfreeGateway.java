@@ -8,6 +8,7 @@ import com.worknai.mobilepay.modules.payments.domain.Payment;
 import com.worknai.mobilepay.modules.payments.domain.PaymentGateway;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.HttpHeaders;
@@ -38,11 +39,14 @@ class CashfreeGateway implements PaymentGateway {
         if (phone == null || !phone.matches("(?:[+]91)?[0-9]{10}")) {
             throw new ProviderFailure(422, "CUSTOMER_PHONE_REQUIRED", true);
         }
-        return call(HttpMethod.POST, "/pg/orders", Map.of(
+        var payload = new HashMap<String, Object>(Map.of(
                 "order_id", payment.id().toString(), "order_amount", BigDecimal.valueOf(payment.amountMinor(), 2),
                 "order_currency", "INR", "order_expiry_time", payment.checkoutExpiresAt().toString(),
-                "customer_details", Map.of("customer_id", payment.owner().toString(), "customer_phone", phone.substring(phone.length() - 10))),
-                payment.id().toString());
+                "customer_details", Map.of("customer_id", payment.owner().toString(), "customer_phone", phone.substring(phone.length() - 10))));
+        if (config.webhookUrl() != null) {
+            payload.put("order_meta", Map.of("notify_url", config.webhookUrl().toString()));
+        }
+        return call(HttpMethod.POST, "/pg/orders", payload, payment.id().toString());
     }
 
     public JsonNode order(UUID payment) {

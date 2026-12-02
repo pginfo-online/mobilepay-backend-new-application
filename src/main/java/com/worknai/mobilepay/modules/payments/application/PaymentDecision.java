@@ -5,7 +5,7 @@ import com.worknai.mobilepay.modules.payments.infrastructure.PaymentWork.Stage;
 record PaymentDecision(Stage stage, long delaySeconds, Effect effect, String reference, String network,
                        Long providerDebit, String issue) {
     enum Effect {
-        NONE, ORDER_READY, CHECKOUT_EXPIRED, CHECKOUT_REJECTED, CAPTURED, PROVIDER_REFERENCE, PROVIDER_PENDING, PROVIDER_UNKNOWN,
+        NONE, ORDER_READY, CHECKOUT_EXPIRED, CHECKOUT_REJECTED, CAPTURED, CAPTURED_AFTER_EXPIRY, PROVIDER_REFERENCE, PROVIDER_PENDING, PROVIDER_UNKNOWN,
         FULFILLED, FAILED, REVERSED, REFUND_OPEN, REFUND_FINISHED
     }
 

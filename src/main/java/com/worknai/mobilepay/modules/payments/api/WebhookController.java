@@ -5,6 +5,8 @@ import com.worknai.mobilepay.common.Crypto;
 import com.worknai.mobilepay.common.Inputs;
 import com.worknai.mobilepay.config.MobilePayProperties;
 import com.worknai.mobilepay.modules.payments.application.PaymentSignals;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -21,11 +23,13 @@ class WebhookController {
     private final MobilePayProperties properties;
     private final PaymentSignals signals;
     private final ObjectMapper mapper;
+    private final Clock clock;
 
-    WebhookController(MobilePayProperties properties, PaymentSignals signals, ObjectMapper mapper) {
+    WebhookController(MobilePayProperties properties, PaymentSignals signals, ObjectMapper mapper, Clock clock) {
         this.properties = properties;
         this.signals = signals;
         this.mapper = mapper;
+        this.clock = clock;
     }
 
     @PostMapping(path = "/payonclick", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -62,7 +66,8 @@ class WebhookController {
     void cashfree(@RequestHeader("x-webhook-signature") String signature,
                   @RequestHeader("x-webhook-timestamp") String timestamp, @RequestBody byte[] body) {
         String secret = properties.cashfree().keySecret();
-        if (!properties.moneyEnabled() || secret.isBlank() || !timestamp.matches("[0-9]{1,16}")) {
+        if (!properties.moneyEnabled() || secret.isBlank() || !timestamp.matches("[0-9]{13}")
+                || Long.parseLong(timestamp) > clock.millis() + Duration.ofMinutes(5).toMillis()) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_WEBHOOK_SIGNATURE");
         }
         byte[] prefix = Crypto.utf8(timestamp);
@@ -77,16 +82,21 @@ class WebhookController {
         if (Set.of("DISPUTE_CREATED", "DISPUTE_UPDATED", "DISPUTE_CLOSED").contains(type)) {
             signals.dispute(payload.path("data"));
         } else if ("PAYMENT_SUCCESS_WEBHOOK".equals(type)) {
-            String orderId = payload.path("data").path("order").path("order_id").asString("");
+            JsonNode data = payload.path("data");
+            String orderId = data.path("order").path("order_id").asString("");
+            String paymentId = data.path("payment").path("cf_payment_id").asString("");
             if (orderId.matches("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
-                signals.captureWebhook(Crypto.sha256(body), orderId);
+                String delivery = paymentId.matches("[0-9]{1,32}") ? orderId + ":" + paymentId : Crypto.sha256(body);
+                signals.captureWebhook(delivery, orderId);
             }
         }
     }
 
     private JsonNode decode(byte[] body) {
         try {
-            return mapper.readTree(body);
+            JsonNode value = mapper.readTree(body);
+            if (value == null || !value.isObject()) throw ApiException.invalid("INVALID_WEBHOOK_ENVELOPE");
+            return value;
         } catch (tools.jackson.core.JacksonException ignored) {
             throw ApiException.invalid("INVALID_WEBHOOK_ENVELOPE");
         }

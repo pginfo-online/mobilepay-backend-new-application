@@ -51,10 +51,11 @@ class PhoneOtpController {
         if (!otp.link(input.challengeId(), input.code(), user)) throw ApiException.invalid("OTP_INVALID_OR_EXPIRED");
     }
 
-    record Number(@NotNull @Pattern(regexp = "(?:[+]91)?[6-9][0-9]{9}") String phone) {
+    record Number(@NotNull @Pattern(regexp = "(?:[+]91)?[6-9][0-9]{9}") String phone,
+                  @Pattern(regexp = "[A-Za-z0-9+/]{11}") String appHash) {
         String canonical() { return phone.length() == 10 ? "+91" + phone : phone; }
     }
-    record Login(@NotNull UUID challengeId, @NotNull @Pattern(regexp = "[0-9]{4}") String code,
+    record Login(@NotNull UUID challengeId, @NotNull @Pattern(regexp = "[0-9]{4}(?:[0-9]{2})?") String code,
                  @NotBlank @Size(max = 80) String deviceName) {}
-    record Confirmation(@NotNull UUID challengeId, @NotNull @Pattern(regexp = "[0-9]{4}") String code) {}
+    record Confirmation(@NotNull UUID challengeId, @NotNull @Pattern(regexp = "[0-9]{4}(?:[0-9]{2})?") String code) {}
 }
